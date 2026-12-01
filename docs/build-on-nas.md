@@ -1,86 +1,31 @@
-# NAS（192.168.99.80）でビルドする
+# NASビルドの現行方針
 
-Mac の Colima は 10 GiB しかなく、カーネルを丸ごと作り直すと OOM で落ちる
-（実測: exit 137。`docker run --name x96max-build` の衝突で 125 になることもある）。
-NAS 側は **28 コア / 125 GiB / 358 GB 空き**なので、そちらで作る方が確実。
+NASは既存のx86_64 Dockerコンテナでaarch64向けにクロスコンパイルできる。QEMUは不要。過去の実績ではNASのwarm更新は1台数分で、MacのColimaのfull buildはメモリ不足で exit 137 になったことがある。完全なcold buildの計測値は未確認。
 
-## 前提の確認（実測）
+## 先に照合する
 
-| 項目 | NAS の状態 |
-|---|---|
-| SSH | `ku@192.168.99.80` に鍵で入れる |
-| CPU / RAM / 空き | 28 コア / 125 GiB / 358 GB |
-| Docker | 29.1.3（`sudo -n docker` で動く） |
-| gcc / make / cpio / rsync / python3 / git | 揃っている |
-| bison / flex | **無い**（Buildroot が要る） |
-| aarch64 クロス gcc | 無い（Buildroot が自分で作る） |
-| QEMU の arm64 エミュレーション | **未登録**（`--platform linux/arm64` は exec format error） |
+- NAS作業ツリーをMacから上書きする前に、候補版と稼働中のファイルの差を確認する。2026-12-01に、DT295用ランチャーでNAS/稼働版が `b95c3135`、Macの追跡版が `b55da9df` と確認した。差にはSBSで使っている番組除外処理が含まれていた。番組除外はその後ソースに取り込まれた。変更後の実機での起動・録画は別に確認する。
+- 同日のNAS exportで3台分の `Image` は全SHA-256が同じだった。これはローカルの旧export、新規ビルド、3台の現在の起動媒体を認定する証拠ではない。
+- 起動ホスト鍵・認可・カード設定と録画領域をソース同期に含めない。既存identityとビルド出力は上書きしない。
 
-## 方法
+## 配備しない共通ビルド候補
 
-`scripts/Dockerfile` は `FROM debian:bookworm` だけで、アーキテクチャを
-指定していない。Buildroot は**クロスコンパイル**するので、コンテナ自体は
-ホストの x86_64 のままでよい。QEMU は要らない。
+`scripts/build-common-in-container.sh <64桁の小文字hex OS ID>` は、コンテナ内で1回だけ共通OSを生成する。`/project` は読取り専用、`/build` は専用のLinuxビルド領域、`/export` は空の候補出力先とする。個体の鍵や設定は渡さない。共通候補は通常initへ進まないので、稼働端末に載せない。
 
-```sh
-# 1. プロジェクトを送る（.git と output は除く。work/ は機体 identity が
-#    入っているので、上書き・削除しないため exclude する）
-rsync -az --delete \
-      --exclude .git --exclude output --exclude work --exclude nas/out \
-      ./ ku@192.168.99.80:~/x96max/
+旧Colimaの空きは約13 GiBで、旧 `O=` は約16 GiBだった。そこで専用の `x96max-common-lab`（72 GiB、8 GiB RAM、4 CPU）を用意した。旧プロファイルやNASに書き込まず、専用DockerのローカルVolumeでビルドする。
 
-# 2. ビルドイメージを作る（初回だけ）
-ssh ku@192.168.99.80 'cd ~/x96max && sudo -n docker build -t x96max-builder:bookworm -f scripts/Dockerfile scripts'
+`/project` にはSiano・PIX・Meson VENC・torneの依存とPIXのパッチ適用スクリプトが必要。ファームウェアは配布条件を確認した手元のものを使う。この手順は依存物の再配布を許可しない。ビルダーは設定で有効なパッケージの主要ファイルがなければ、コンパイル前に停止する。
 
-# 3. unit をビルドする（identity は機体ごとに変える: unit2=ramboot-identity、
-#    unit1=ramboot-identity-unit1、unit3=ramboot-identity-unit3）
-ssh ku@192.168.99.80 'cd ~/x96max && sudo -n docker run --rm --user root \
-  -v x96max-nas-build:/build -v "$PWD:/project:ro" -v "$PWD/output/ramboot-unit1:/export" \
-  -v "$PWD/work/ramboot-identity-unit1:/identity" \
-  -e X96MAX_PROFILE=ramboot -e X96MAX_UNIT=1 -e JOBS=20 -e FORCE_UNSAFE_CONFIGURE=1 \
-  x96max-builder:bookworm bash /project/scripts/build-in-container.sh'
+読取り専用の `/cache` に固定版Buildroot tarballと `dl/<package>/<archive>` を置く。そのキャッシュは `X96_COMMON_SOURCE_CACHE=/cache` で指定する。信頼済みの公開ソースを使い、未検証のアーカイブを混ぜない。コピーするのは公開アーカイブだけで、旧 `O=`・ロック・展開済みツリーは再利用しない。BuildrootとLinuxのSHA-256が違えば展開前に停止する。ネット接続を防ぐにはコンテナを `--network none` で起動する。
 
-# 4. 成果物を Mac へ戻す
-rsync -az ku@192.168.99.80:~/x96max/output/ramboot-unit1/ output/ramboot-unit1/
-```
+専用VMでBuildroot 2026.08.1とLinux 6.18.62のフルビルドを完了した。ネット接続なしの `x96-common-build-r7` で生成し、エクスポートにある9ファイルのSHA-256を照合した。
 
-## 注意
+この新規カーネル・CPIO・DTBで検査専用の `lab-r7` を組んだ。3像でカーネルとCPIOのSHA-256が共通で、DTBはそれぞれ台帳と一致した。FAT全体と128 MiB区画のSHA-256も記録した。`/init` は停止専用のままで、個体の認証情報やその後に追加したEIT診断は含まない。稼働媒体に書かない。
 
-- **`bison` と `flex` が無い。** コンテナの中で入れるので、ホスト側に
-  入れる必要は無い（Dockerfile が `apt-get install` している）。
-- **`FORCE_UNSAFE_CONFIGURE=1` が要る。** `--user root` で動かすと host-tar の
-  configure が落ちる。根拠は「root では実行できない」のエラー（2026-11-22 実測）。
-- **`site = local` のパッケージの再 rsync はスキップされる。**
-  例は stb-streamer である。ビルドボリュームの
-  `output/build/stb-streamer-local/` は
-  初回 rsync のままで止まり、リポジトリのソースを直しても再コンパイルされない。
-  ソースを変えたら、まず次のコマンドでパッケージの作業ディレクトリを消す。
-  そのあとでビルドする。
+## 次の生成経路の受入条件
 
-  ```sh
-  sudo -n docker run --rm -v x96max-nas-build:/v alpine \
-    sh -c 'rm -rf /v/output/build/stb-streamer-local'
-  ```
+[固定した取得元](../sources.lock.json) とビルド設定を記録し、旧stampや他機体の生成物を引き継がない作業領域で、共通カーネルとrootfsを一度だけ生成する。録画領域とビルド領域を分け、録画I/Oへの影響が出たら止める。機体ごとの成果物は一時領域から検査後に公開し、unit2の番号も省略しない。
 
-  2026-11-22 にこれを怠って、EPG 追加の入った rootfs に旧 eit_watch が入った
-  （ローカルアーカイブの検証記録）。焼く前に export の rootfs から
-  `usr/bin/eit_watch` を取り出して strings で確認すると確実である。
-- **identity は機体ごとに分ける。** unit3 は 11/19 の構築時に unit2 の identity
-  が流用された。そのため SSH ホスト鍵が混線した
-  （ローカルアーカイブの検証記録）。
-  `scripts/build-linux.sh` の対応表（unit3 → `ramboot-identity-unit3`）に従う。
-- 2つの環境で作った `rootfs.cpio.uboot` は、タイムスタンプや一時ファイルの
-  都合で**バイト単位では一致しない**ことがある。同じ機能かを確かめるには
-  中身を展開して `usr/bin/bcasd` などの大きさと配置を見る。
-- `FR30_TOOLCHAIN` を使う場合（CFW のファームを再ビルドするとき）は、
-  `/build/fr30-elf` を NAS のボリュームにも作る必要がある。
-  手順はローカルアーカイブの unit2-stage3-cfw.md と同じ。
+Buildrootの `SITE_METHOD=local` は既存のソースコピーを再利用することがある。以前はそれにより変更前の `eit_watch` がrootfsに入った。版の一致はソースmtimeや `uname -r` でなく、完成アーカイブ内のバイナリで確認する。
 
-## 実績
-
-- NAS: 2026-11-22 に unit1/unit2/unit3 の rootfs 更新ビルドを通して完了。
-  カーネルは volume のキャッシュで流用し、rootfs と post-image だけが更新される
-  （1 unit あたり数分）。unit2 は ローカルアーカイブの再起動検証 の再起動検証で
-  実機に焼いて確認済み。
-- Mac（Colima 10 GiB / JOBS=3）: exit 0 で完走。ただしカーネルを消して
-  やり直すと OOM になりやすい。
+現行のローカル診断と配備停止条件は [起動イメージ手順](ram-rootfs.md) を参照。旧Dockerコマンドと同期例はGit履歴（`9672cb2`）にあるが、運用環境には再実行しない。

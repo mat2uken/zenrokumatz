@@ -1,132 +1,110 @@
-# 1代目・2代目・3代目のRAM起動・更新手順
+# X96Max_P 起動イメージの検査・更新・復旧
 
-両機とも、起動時だけ媒体からLinuxとinitramfsを読み、以後はRAMだけで動かす。initramfsは、OS全体をメモリ上に展開するアーカイブである。稼働中は起動媒体をマウントせず、swapも使わない。録画先は従来どおりNASとする。**再起動時には起動媒体が必要である。**
+## 現在の状態（2026-12-01 JST、SSHとHTTPで確認）
 
-| 対象 | IP | 起動媒体 | メモリ・PHY | ビルド時の選択 | DTB |
-|---|---|---|---|---|---|
-| 1代目 | 192.168.99.109 | SD、U-Boot mmc0:1 | 2GiB・内部PHY | `X96MAX_UNIT=1` | `meson-g12a-x96-max-p.dtb` |
-| 2代目 | 192.168.99.123 | USB、U-Boot usb0:1 | 4GiB・ePHY | `X96MAX_UNIT=2` | `meson-g12a-x96-max-p-ephy-4g.dtb` |
-| 3代目 | 192.168.99.56 | SD、U-Boot mmc0:1 | 4GiB・外部PHY（SM1） | `X96MAX_UNIT=3` | `meson-g12a-x96-max-p-sm1.dtb` |
+| 機体 | 起動 | ハードとチューナー | 局 |
+|---|---|---|---|
+| `unit1` | SD・p2 ext4 | G12A／2 GiB／内蔵PHY／PX-S1UD usbfs | 地上17、SID 35864 |
+| `unit2` | USBからRAM | G12A／4 GiB／外部PHY／DT295-CFW | BS09_0、SID 211 |
+| `unit3` | SDからRAM | SM1／4 GiB／外部PHY／DT295-CFW | 地上15、SID 35856 |
 
-3代目は SM1（aml_dt `sm1_ac213_4g`）で、U-Boot が `meson-g12a-x96-max-p-sm1.dtb` を
-ロードする（[U-Boot定義](<../output/ramboot-unit3/ramboot-unit3-uboot.txt>)）。G12A 系の
-DTB では USB/vdec が壊れるため取り違えない。
+3台とも `uname -r` は `6.18.62`。同じ版表示でも、unit1の稼働カーネルは他2台とビルドが異なる。unit3の `g12a_u212_v1#` は同型のプロンプトでしかなく、UART記録の `aml_dt=sm1_ac213_4g` とLinuxのSoC実測はSM1を示す。unit3のSD起動前にはUSB初期化も必要。
 
-1代目はPX-S1UD・テレビ静岡ch17・CM特徴量を維持する。2代目はDT295・BS11で、内蔵カードを使う。
-3代目はDT295・CFW・SBS ch15である。
+[同梱の台帳](../board/x96max/fleet.json) のDTB、`aml_dt`、局は検査対象の構成を示す。MAC、SSH鍵指紋、SD CID、USBシリアル、ネットワークアドレスは架空。運用では別保管の台帳を `--fleet <運用台帳>` でサブコマンドの前に指定する。同梱台帳で作った像や照合結果を運用に流用しない。台帳の登録値と実機を照合する。台帳に載っていても書込みは許可されない。予備媒体への交換は使用する媒体の登録と検証を経て行う。IP、ラベル、セクタ数、プロンプトのどれも単独では照合に使わない。
 
-## 媒体の照合
+unit1は映像選択の不具合から、退避済みディスク用カーネル・DTBとp2で復旧した。RAM版でもPX-S1UDの列挙はできていたため、欠落ドライバを補う修正ではない。unit1へ負の `-map` を持ち込まない。unit3の稼働版は `PIX_DROP_PROGRAM=36240` を使用しており、手元ソースとNAS版の挙動差を局ごとの試験なしで消さない。
 
-デバイス名は再列挙で変わるため、名前だけで判断しない。起動用 FAT 区画は
-`blkid` のラベル `X96BOOT`（1代目）または `X96RAMBOOT`（2・3代目）で探す。
+## 現在使える検査（機器への書込み不可）
 
-- 1代目SD：CID `02544d53453132388907e3202f01a300`、241745920 sectors。
-- 2代目USB：62533286 sectors。
-- 3代目SD：CID `035344534c33324780b468426a011a00`（SanDisk SL32G 31.9GB）。
-
-identity は機体ごとに分ける（[build-on-nas.md](build-on-nas.md)）。
-`work/ramboot-identity-unit1`、`work/ramboot-identity`（2代目）、
-`work/ramboot-identity-unit3`。3代目は 11/19 の構築時に 2代目の identity が
-流用されたため SSH ホスト鍵が混線した。2026-11-22 に固有 identity で焼き直した
-（ローカルアーカイブの検証記録）。identity を替えて焼き直すと SSH ホスト鍵が
-変わる。その場合、Mac と NAS の known_hosts の更新が一度だけ必要になる。
-
-## 更新手順（tools/flash-ramboot-over-ssh.sh）
-
-docs/ram-rootfs.md の手順を NAS 側で実行するスクリプト
-[tools/flash-ramboot-over-ssh.sh](<../tools/flash-ramboot-over-ssh.sh>) がある。
-スクリプトが行うのは次の範囲までである。
-
-- RAM rootfs の確認と媒体照合
-- 転送と SHA256 検証、FAT マウント、旧ファイル退避、書き込み
-- FAT 上での SHA256 照合、sync・アンマウント
-
-**再起動は行わない**。ハッシュが一致するファイルは書き換えない
-（ローカルアーカイブの検証記録 §1 と同じ方針）。
-スクリプトを使わず手で行う場合は以下のとおり。
-
-1. ホストから、対象機の3本をRAM上の一時領域へ転送する。
-2. 照合した起動用FAT区画だけをマウントする。元の起動ファイルを退避してから3本を更新する。容量を確認し、元の退避を新しいファイルで上書きしない。媒体全体を初期化せず、既存ext4も消さない。
-3. RAM側とFAT側の3本のSHA256がすべて一致することを確かめる。`sync` 後にアンマウントする。不一致やI/Oエラーがあれば再起動せず、RAMで動く状態を保って原因を調べる。
-4. 対象機だけを再起動し、次節の確認を行う。**再起動は必ずユーザー確認を取る。**
-
-## 再ビルドする
-
-保守担当者はリポジトリのルートで実行する。Dockerの `colima-x96max-linux` contextと、既存の公開鍵入力が必要である。ホスト検査にはPython 3.9以上とCコンパイラも使う。1代目は次を使う。
+検査CLIには Python 3.11 以降が必要。
 
 ```sh
-X96MAX_PROFILE=ramboot X96MAX_UNIT=1 ./scripts/build-linux.sh
-RAMBOOT_UNIT=1 RAMBOOT_CPIO=output/ramboot-unit1/rootfs.cpio.gz \
-  /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 tools/x96_image.py inspect --unit unit3
+python3 tools/x96_image.py --fleet <運用台帳> verify-export --unit unit3 --export <保管済みの出力先>
+python3 tools/x96_image.py --fleet <運用台帳> accept --unit unit3
 ```
 
-2代目は次を使う。`X96MAX_UNIT` を省略したRAMビルドも、従来どおり2代目を選ぶ。取り違えを避けるため、保守時は機体を明示する。
+- `inspect` は台帳だけを読む。ネットワークやUARTには接続しない。
+- `verify-export` はローカルの保存物だけを読む。`fdtget`（dtc付属）が必要。DTBのmodel・メモリ・PHY mode・vdec、uImageのヘッダと実payload、CPIO内のhostname・チューナー・局を照合する。成功しても、実際のFATや実機、鍵、書込み可否を証明しない。古いMacのunit3 exportは照合表にSM1 DTBがなく、拒否が正しい。
+- `verify` は完成FAT像を別保管の2種類のSHA（像全体とmanifest）で照合する。`mtools` と `fdtget` が必要。媒体に接続せず、書込みや起動を承認しない。
+- `accept` は対象STBの `/v1/status` と `/v1/program`、NASの `/api/nodes` だけをGETで読む。送出増分、既存読者、局IDを照合する。2026-12-01の確認ではMacからの直接GETは403だった。許可済みの録画管理NASから実行し、許可リストは変更しない。AV・CM・媒体内容は別の検査が必要。`/v1/streams` を検証のために開かず、純正DT295の能動受信、再選局、USBリセットもしない。
+
+UART候補は `python3 tools/uboot_boot_linux.py --render-only --ramboot --unit 3` で確認できる。これは未認定の表示であり、実機に送らない。`verify-export` の成功を代用して `booti` や `saveenv` へ進まない。残っている汎用UART診断ツールは配備手順に含めず、実機へのコマンド送信には使わない。
+
+[3台共通化の引継ぎ](x96-rollout-handoff.md)に、検証済み候補と実機に進む前の残作業をまとめた。保管済みラボ像の再検査は、生成時の台帳と独立した照合値を指定して `verify-lab-fleet` を使う。
+
+## オフラインの候補組み立て
+
+`package-lab` は管理下で生成した共通の `Image` とrootfsから、対象DTBだけが異なるFAT候補を作る。入力元の `SHA256SUMS` と形式の検査だけでは、作成元や実行時の挙動を認定できない。出所不明の共通出力を使わない。
 
 ```sh
-X96MAX_PROFILE=ramboot X96MAX_UNIT=2 ./scripts/build-linux.sh
-RAMBOOT_UNIT=2 RAMBOOT_CPIO=output/ramboot/rootfs.cpio.gz \
-  /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 tools/x96_image.py package-lab --all --release <id> --common <共通export> --output-root <既存dir>
 ```
+`mkfs.vfat`、`mtools`、`fdtget` を使用。`--all` は全登録機を選ぶ明示指定で、単機検査の `--unit` は省略できない。
 
-成果物は [1代目用ディレクトリ](<../output/ramboot-unit1/>) と [2代目用ディレクトリ](<../output/ramboot/>) に分ける。起動に必要なのは、カーネル・該当機体のDTB・uImage形式のinitramfsの3本である。
+各像のSHAは別保管用の release record に記録する。候補自身に含まれる照合値だけを信頼しない。候補は個体鍵を持たず、早期initが通常サービスを始めずに停止する。**起動試験・実機書込みには使わない。**
 
-```text
-Image
-meson-g12a-x96-max-p.dtb           # 1代目
-meson-g12a-x96-max-p-ephy-4g.dtb   # 2代目。DTBはどちらか1本
-rootfs.cpio.uboot
-```
+### 予備媒体IDの検査専用FATを作る
 
-古いU-Bootは生のgzipを拒否するため、標準のuImageヘッダーで包んだ形式を使う。検査用のgzip CPIOを、起動ファイルの代わりにコピーしない。ディスク用ビルドは `X96MAX_PROFILE=disk` で残すが、通常のRAM運用には使用しない。設定の選択元は [ビルド入口](<../scripts/build-linux.sh>)、[共通fragment](<../board/x96max/ramboot.fragment>)、[1代目fragment](<../board/x96max/ramboot-unit1.fragment>)、[2代目fragment](<../board/x96max/ramboot-unit2.fragment>) である。
+`package-spare-lab` は3台分の予備媒体登録を使う。稼働媒体IDを使う `package-lab` とは別の経路。登録は `schema: 1`、`release`、`units` のJSONとし、各機の行は媒体台帳と同じ形式で第1区画を指定する。
 
-SSHホスト秘密鍵は [1代目identity](<../work/ramboot-identity-unit1/>) と [2代目identity](<../work/ramboot-identity/>) に分離する。既存機を移行するときは、その機体の鍵を先に取り込み、再ビルドでも再利用する。既存のB-CAS接続設定、ネットワーク設定、SSH公開鍵、初期ロゴキャッシュも機体別に取り込める。処理は [finalizeスクリプト](<../board/x96max/ramboot-finalize.sh>) の明示した入力だけに限り、CPIO専用の作業領域へコピーする。共通targetへ秘密情報を混ぜない。
-
-identityを安全にバックアップする。Gitへ追加したり、ほかの機体へ流用したりしない。**起動アーカイブとディスクイメージにも秘密鍵が含まれる。公開配布しない。** TFTPによる復旧転送は信頼できるLANだけで行い、転送後に臨時サーバーを停止する。
-
-## 起動媒体を更新する
-
-SSHで対象機に接続し、rootがRAM上の `rootfs` であることを確認する。起動用区画は未マウントでなければならない。接続先、媒体の個体番号、DTBのいずれかが不一致なら止める。rootがext4の場合も、この通常更新手順は使わない。初回移行としてUART・退避・一時起動を別途用意する。
-
-媒体の照合は前節の表を使う。デバイス名は再列挙で変わるため、名前だけで判断しない。
-
-1. ホストから、対象機の3本をRAM上の一時領域へ転送する。
-2. 照合した起動用FAT区画だけをマウントする。元の起動ファイルを退避してから3本を更新する。容量を確認し、元の退避を新しいファイルで上書きしない。媒体全体を初期化せず、既存ext4も消さない。
-3. RAM側とFAT側の3本のSHA256がすべて一致することを確かめる。`sync` 後にアンマウントする。不一致やI/Oエラーがあれば再起動せず、RAMで動く状態を保って原因を調べる。
-4. 対象機だけを再起動し、次節の確認を行う。**再起動は必ずユーザー確認を取る。**
-
-配信設定は [1代目defaults](<../board/x96max/ramboot-unit1-overlay/etc/default/pix-stream-linux>) または [2代目defaults](<../board/x96max/ramboot-overlay/etc/default/pix-stream-linux>) へ反映して再ビルドする。RAM上で変更した設定、ログ、追加パッケージ、ロゴ更新は再起動で消える。PX-S1UDは既存B-CAS経路を使い、DT295の内蔵カード設定では外部B-CASサービスを待たない。
-
-## 起動後を確認する
-
-SSHで `mount`、`cat /proc/cmdline`、`cat /proc/swaps` を実行する。合格条件は、rootが `rootfs` であり、SD・USBのroot指定、ブロックデバイスのマウント、swapがないことである。NASから対象機を確認する。
+稼働媒体と予備媒体の物理ID・FAT IDは重複させない。予備媒体同士のSD CID、USBシリアル、FAT IDの重複も拒否する。登録を稼働機から自動生成せず、登録と共通エクスポートの `SHA256SUMS` のSHA-256を別に保管する。
 
 ```sh
-# 1代目。2代目はIPを192.168.99.123へ変更する。
-curl -fsS http://192.168.99.109:40774/v1/status
-curl -fsS http://192.168.99.109:40774/v1/program
+python3 tools/x96_image.py package-spare-lab --all --release <id> \
+  --common <共通export> --output-root <既存dir> \
+  --registration <登録JSON> --registration-sha256 <登録pin> \
+  --common-sums-sha256 <共通exportのSHA256SUMSのpin>
+
+python3 tools/x96_image.py verify-spare-lab --unit unit1 --release <id> \
+  --image <候補img> --image-sha256 <像pin> --manifest-sha256 <manifest-pin> \
+  --registration <登録JSON> --registration-sha256 <登録pin> \
+  --common-sums <共通exportのSHA256SUMS> --common-sums-sha256 <共通exportのpin>
 ```
 
-`capturing:true` だけで判断せず、時間を置いたときに `totalPushed` が増え、NASの録画が再開することを確かめる。映像・音声、EITの番組情報、1代目のCM特徴量、局ロゴも確認する。起動後に媒体を外す試験は、先に全区画の未マウントとswapなしを確認する。媒体を外した状態でもSSH・配信が継続すれば、稼働中の媒体非依存を確認できる。
+像内のmanifestは登録全体と共通出力のSHA-256に結び付く。対象行が同じでも、他機の登録を差し替えれば不一致になる。カーネル・個体DTB・rootfs本体は、別に指定した共通ビルド記録と照合する。起動するコードの来歴は、共通ビルド記録を採取した側で確認する。
 
-1代目へ4GiB DTBを適用しない。2代目でもLinuxのメモリ量はファームウェアの予約を除いた値になる。4GiB全部を強制公開しない。使用範囲の根拠は [2代目専用DTS](<../board/x96max/dts/amlogic/meson-g12a-x96-max-p-ephy-4g.dts>) にある。
+停止用rootfsと公開設定だけを使う。通常の `verify` や起動照合では受け入れない。実物の媒体・安全な切戻し・同局代録・操作別承認を証明しないため、書込みや起動には使わない。現時点の確認は架空の登録だけ。
 
-## 起動・チューナーを復旧する
+## 書込み後の読戻しを検査するための準備
 
-起動ファイルを読めなければU-Bootで停止する。古いRAM内容を使った起動は行わない。[1代目U-Boot定義](<../board/x96max/ramboot-unit1-uboot.txt>) または [2代目U-Boot定義](<../board/x96max/ramboot-uboot.txt>) を一時実行する。ログイン・同一鍵SSH・配信・媒体非依存を確かめるまで `saveenv` しない。1代目のUARTは `ku@192.168.99.10` のUSBシリアルで利用できる。読み書き権限を確認し、ほかのシリアル利用者と同時接続しない。
+`verify` は、独立に指定したイメージとmanifestのSHA-256を照合した後、私有コピーのFAT全体のSHA-256も返す。新しい読戻し検査はこの値と区画の長さを使う。開始1 MiB・容量128 MiBのFAT区画全体を比較する。
 
-区画を読めない場合は、UARTから [一時起動ツール](<../tools/uboot_boot_linux.py>) を使う。`--ramboot --unit 1` または `--ramboot --unit 2` に、`--tftp-server` と転送元IPv4を指定する。ツールはファームウェアの `aml_dt` が選択機体と一致することを確認してからロードする。媒体の初期化やMBR書込みを繰り返さない。
+検査は、呼び出し元の読取り専用ブロックFDを使う。読取りの前後で選択した区画、容量、親の `diskseq` を照合する。現在は通常ファイルとFDを模した試験のみ。実媒体を開くCLI、書込み、旧媒体への復元は追加していない。FDが返すバイトの一致だけでは、書込みの永続性を証明できない。
 
-元のディスク起動へ戻す場合は、UARTのU-Bootで退避した定義を確認する。
+## 登録した予備媒体の事前判定
 
-```text
-# 1代目はlinux_boot、2代目はlinux_boot_usbが旧定義。
-printenv bootcmd_before_ramboot
-setenv bootcmd ${bootcmd_before_ramboot}
-saveenv
-```
+予備媒体には稼働中のどの機体とも異なるCIDまたはUSBシリアルと、別のFAT IDが必要。SDとUSBを取り違えない。固定FAT区画が収まらない容量なら止める。保存したデバイス一覧から、対象ディスクと全区画の使用状況を確かめる。root・mount・swap・holderに見つかれば止める。
 
-元のext4の健全性は別途確認する。1代目でカーネル・DTBも戻す場合は、RAMで動く状態からFAT上の退避を復元し、SHA256を照合してから切り替える。戻せない場合も、TFTPからRAM起動して読取り専用で調査できる。
+現在は模擬試験のみ。保存データが最新か、別のマウント名前空間や他の処理が使っていないかは確認しない。現行の検証専用イメージが付けるFAT IDを、予備媒体の登録値に流用しない。切戻し前の退避は[旧環境の退避確認](x96-rollback.md)を参照。
 
-DT295の復旧が必要なら、全USB区画をアンマウントしてから `pix-dt295-reset` を実行する。配信は数十秒止まる。共通の [リセット処理](<../board/x96max/overlay/usr/bin/pix-usb-reset-common>) は、USB上のroot・データマウント・swap・不明なブロック構成を拒否する。制限は1起動につき最大3回、間隔300秒である。拒否や再列挙失敗時に、sysfsへ直接書いたり制限ファイルを消して連打したりしない。ログとマウント状態を調べる。
+## 配備を有効にするための条件
 
-カーネルは、コントローラーの切断時に `_regulator_put` の警告を出すことがある。RAM起動は、この警告自体を修正するものではない。警告が連続する場合は復旧を止め、ログを保存する。
+1. 同じバイト列の共通カーネル・rootfsと、対象1台のDTB・個体束を作る。独立に記録したreleaseから、完成FATの全SHAと内容を検証する。機体・世代が1つでも不一致なら配布しない。
+2. 旧媒体は保全する。記録済みの筐体・予備媒体・同一局の代録・旧env/鍵/起動物の読戻しと、現地UART・電源を用意する。128 MiBのFATに現サイズの2世代は入らないので、旧版を削って空きを確保しない。
+3. 別承認の一時起動で、保存済みの旧envを変更せずに試験する。SoC・実媒体・DTB・起動データを、検証済みの選択ルールで照合する。古いU-Bootで比較失敗時の停止が実証できなければ無人起動を認定しない。
+4. 受動監視に加え、NASの完了partで正しい番組・映像・音声・CM入力を確認する。対象局の代録と元録画が前後で重なること、他2台の録画が途切れないことを確認する。恒久化は一時起動・切戻し試験の後、別承認で行う。
+
+## 操作別の承認記録
+
+書込み・一時起動・恒久化で承認を使い回さない。模擬検査は `write`、`trial-boot`、`promote` を区別する。対象機・版・別登録の予備媒体、イメージ・manifest・切戻し用退避・操作に必要な証拠の各SHA-256を一致させる。承認記録そのもののSHA-256も別保管の値と照合する。
+
+記録の有効時刻はUTCで、承認時刻から失効時刻の直前まで、最長24時間。模擬試験では既使用IDも拒否する。ただし承認者の本人確認、証拠の中身、時刻の取得元、記録の永続的な消費は検査しない。一致しても実機操作は許可しない。
+
+### 署名と再利用防止の模擬試験
+
+`check_signed_operation_fixture` は、通常の承認記録の照合に加え、Ed25519署名を検証する。公開鍵は生の32バイト、署名は生の64バイト。公開鍵のSHA-256は署名や承認記録とは別に指定する。試験の公開鍵は信頼できる方法で生成し、署名と一緒に受け取った鍵をそのまま信頼しない。
+
+署名対象は `x96max-operation-approval-fixture-v1`、NUL 1バイト、記録JSONの元バイト列を連結したもの。JSONを整形し直さない。OpenSSL 3/4の信頼済み絶対パスを使う。秘密鍵を検査側へ渡さない。実際の運用鍵はこの試験に使わない。
+
+再利用を試験する場合は、呼び出し元が管理する `0700` の試験用ディレクトリを開き、FDを渡す。署名と条件が一致した後だけ、IDに対応するマーカーを排他的に作る。同じ台帳では対象機や操作を変えても、同じIDを使えない。マーカー作成後の同期に失敗した場合は処理を止め、マーカーを消さない。
+
+この試験は、実際の承認者・現在時刻・切戻しや代録の証拠を認定しない。別台帳への差替えやバックアップ復元、電源断後の耐久性も検証しない。書込み・一時起動・恒久化の許可は常に `false`。
+
+## 停止と切戻し
+
+書込み照合・代録・現地復旧のどれかが欠ければ、オフライン検査で止める。稼働中のunit1のSDへRAM用更新を適用しない。旧SSH書込、旧SD消去・部分更新、旧UART永続化スクリプトは拒否する。媒体を強制的にアンマウント・初期化して回避しない。
+
+一時起動の失敗時は、対象機の確認済み旧媒体・旧env・identityへ戻す。unit1の復旧一式にはディスク用kernel/DTBとp2が必要。unit3のエンコード中のソフト再起動はハングの実績があり、現地電源操作なしには切り替えない。NASや他2台の再起動、カードの借用、録画原本やDBの削除・移行を切戻しに含めない。
+
+初期の媒体・U-Boot手順はGit履歴に保存されている（`9672cb2` 時点）。運用手順ではなく、復旧資料の来歴として参照する。

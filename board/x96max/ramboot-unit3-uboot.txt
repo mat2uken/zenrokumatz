@@ -1,3 +1,4 @@
+# HISTORICAL REFERENCE ONLY: raw loads do not validate the intended release.
 # Unit 3 only. This unit's U-Boot prompt is g12a_u212_v1# and its aml_dt is
 # sm1_ac213_4g, so the machine is SM1 (S905X3) even though the board id says
 # u212: the pick below loads meson-g12a-x96-max-p-sm1.dtb, the DTB every
@@ -15,6 +16,3 @@ setenv linux_boot_ram 'run ram_boot_setup; run ram_boot_pick_dtb; for ram_try in
 # the USB area aborts inside Linux, so the retry loop above is not optional.
 # panic_on_oops=1 panic=8 turns a wedged encoder into a reboot back into this
 # same path. Unit 2 runs this exact recipe in production (restart-recipe log).
-setenv bootcmd 'run linux_boot_ram'
-saveenv
-run linux_boot_ram

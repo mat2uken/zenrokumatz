@@ -1,5 +1,7 @@
 # X96Max_P の起動先をLinuxへ固定した記録
 
+**履歴のみ。下記の旧起動切替・書込みコマンドは実行しない。** 現行の検査と配備停止条件は [起動イメージ手順](../../docs/ram-rootfs.md) を参照。
+
 作成日: 2026-11-14
 
 - 対象: X96Max_P（192.168.99.109、Amlogic G12A / S905X2、2 GiB）
@@ -85,7 +87,7 @@ saveenv
 reset
 ```
 
-`tools/uboot_set_boot.py --target android --reboot-from-linux`でも同じことができる。Linuxへ戻すときは`--target linux`。
+当時は `tools/uboot_set_boot.py` でも試した。現在、このツールは停止している。
 
 2026-11-14に実機で往復を確認した。
 
@@ -98,7 +100,7 @@ reset
 
 Android側のシェルは`console:/ #`で、`id`が`uid=0(root)`を返す。`reboot`はそこから実行できた。
 
-U-Bootのプロンプトに入るには、電源投入前に`tools/uboot_boot_linux.py`を走らせてEnterを送り続ける。ただし`bootcmd`がLinuxを指している状態では、自動起動が始まる前に割り込む必要がある。
+当時は起動時にUARTで自動起動を中断した。現在の `tools/uboot_boot_linux.py` は未認定のコマンド表示に限り、UARTへ送信しない。
 
 ## 7. U-Bootコンソールの扱い
 
@@ -115,9 +117,9 @@ U-Bootのプロンプトに入るには、電源投入前に`tools/uboot_boot_li
 | 変更前の環境変数（86項目） | `work/archive/docs/artifacts/uboot-env-x96max-p-20261114.txt`（ローカルアーカイブ） |
 | Linux起動の手動手順 | `board/x96max/uboot-manual.txt` |
 | Android起動を維持する変数 | `bootcmd_android`（上記） |
-| 起動先の切り替え | `tools/uboot_set_boot.py` |
+| 当時使った起動先の切り替えツール（停止済み） | `tools/uboot_set_boot.py` |
 
-環境変数を丸ごと控え直すときは`tools/uboot_set_boot.py --dump<file>`を使う。以前の控えは8,000バイトで切れているため、完全な控えが必要なら取り直す。
+以前の環境変数の控えは8,000バイトで切れており、復旧用の完全な退避ではない。
 
 ## 9. 注意
 
