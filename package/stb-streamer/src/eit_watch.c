@@ -15,6 +15,10 @@
  * present/following と schedule 表（0x50–0x5f）から番組表を蓄積し、
  * --epg（既定 /dev/shm/pix/epg.json）に JSON で書き出す。stb_http が
  * /v1/epg で公開し、NAS が取得してカタログに供給する（mirakc は使わない）。
+ *
+ * --service-id SID を指定すると、現行の PAT 全体で指定局を確認してから EIT を採る。
+ * 保存済み TS の確認だけなら --inspect-service SID --at-ms UNIX_MS。指定局の
+ * PAT を確認した後の EIT だけを使い、状態ファイルや時計を参照せず ID を返す。
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -27,6 +31,7 @@
 #include <unistd.h>
 
 #include "arib_text.h"
+#include "eit_pat.h"
 #include "logo_cdt.h"
 #include "logo_store.h"
 
@@ -83,11 +88,56 @@ static void logo_debug(void *user, uint16_t pid, const uint8_t *section, size_t 
 
 /* ---- 出力 ---- */
 
+static int g_target_sid;
+static int g_metadata_io_failed;
+static int g_metadata_disabled;
+
+static void metadata_error(const char *op, const char *path, int error)
+{
+    if (g_target_sid) {
+        fprintf(stderr, "eit_watch: cannot %s %s: %s\n", op, path, strerror(error));
+        g_metadata_io_failed = 1;
+    }
+}
+
+/* Reject obvious collisions before any unlink. The caller must dedicate
+ * both output paths and their .tmp names, including aliases, to this process. */
+static int metadata_uses_tmp(const char *path, const char *base)
+{
+    size_t n = strlen(base);
+    return !strncmp(path, base, n) && !strcmp(path + n, ".tmp");
+}
+
+static FILE *metadata_open(const char *path, char *tmp, size_t cap)
+{
+    int n = snprintf(tmp, cap, "%s.tmp", path);
+    if (g_target_sid && (n < 0 || (size_t)n >= cap)) {
+        metadata_error("write", path, ENAMETOOLONG);
+        return NULL;
+    }
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        metadata_error("open", tmp, errno);
+    return f;
+}
+
+static void metadata_finish(FILE *f, const char *tmp, const char *path, int legacy_ignore_close)
+{
+    int error = g_target_sid && ferror(f) ? EIO : 0;
+    if (fclose(f) != 0 && (g_target_sid || !legacy_ignore_close))
+        error = errno ? errno : EIO;
+    if (error) {
+        metadata_error("write", tmp, error);
+        return;
+    }
+    if (rename(tmp, path) != 0)
+        metadata_error("replace", path, errno);
+}
+
 static void state_write(const char *path, const Program *p)
 {
     char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    FILE *f = metadata_open(path, tmp, sizeof(tmp));
     if (!f)
         return;
     fprintf(f,
@@ -96,8 +146,7 @@ static void state_write(const char *path, const Program *p)
             p->service_id, p->event_id, (long long)p->start_ms,
             (long long)p->duration_ms, (long long)p->wall_ms,
             p->continues, p->stops, p->name);
-    fclose(f);
-    rename(tmp, path);
+    metadata_finish(f, tmp, path, 1);
 }
 
 /*
@@ -303,8 +352,7 @@ static void epg_flush(int force)
         memset(&g_epg[i], 0, sizeof(g_epg[i]));
 
     char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", g_epg_path);
-    FILE *f = fopen(tmp, "w");
+    FILE *f = metadata_open(g_epg_path, tmp, sizeof(tmp));
     if (!f)
         return;
     fprintf(f, "{\"serviceId\":%d,\"generatedAt\":%lld,\"events\":[",
@@ -317,9 +365,36 @@ static void epg_flush(int force)
                 (long long)g_epg[i].start_ms, (long long)g_epg[i].duration_ms, esc);
     }
     fprintf(f, "]}\n");
-    if (fclose(f) != 0)
-        return;
-    rename(tmp, g_epg_path);
+    metadata_finish(f, tmp, g_epg_path, 0);
+}
+
+static void reset_selected_metadata(const char *state_path)
+{
+    g_service_id = -1;
+    memset(&g_last, 0, sizeof(g_last));
+    memset(g_names, 0, sizeof(g_names));
+    g_name_next = 0;
+    memset(g_epg, 0, sizeof(g_epg));
+    g_epg_dirty = 0;
+    g_epg_last_flush = 0;
+
+    /* Both paths are dedicated outputs. If one cannot be invalidated,
+     * do not publish a mixture of old and new metadata. Keep forwarding TS. */
+    const char *paths[] = {state_path, g_epg_path};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (unlink(paths[i]) != 0 && errno != ENOENT) {
+            metadata_error("remove stale metadata at", paths[i], errno);
+            g_metadata_disabled = 1;
+        }
+    }
+}
+
+static void stop_selected_on_io_error(const char *state_path)
+{
+    if (g_metadata_io_failed && !g_metadata_disabled) {
+        g_metadata_disabled = 1;
+        reset_selected_metadata(state_path);
+    }
 }
 
 static void event_name(const uint8_t *sec, size_t off, size_t desc_len,
@@ -369,6 +444,13 @@ static int64_t bcd_duration_ms(const uint8_t *p)
     if (hh > 23 || mm > 59 || ss > 59)
         return -1;
     return (int64_t)(hh * 3600 + mm * 60 + ss) * 1000;
+}
+
+/* Match the half-open broadcast interval, skipping short promos. */
+static int event_at(int event_id, int64_t start_ms, int64_t duration_ms, int64_t at_ms)
+{
+    return event_id != 0 && start_ms > 0 && duration_ms >= 180000 &&
+           at_ms >= start_ms && at_ms < start_ms + duration_ms;
 }
 
 /* ---- PSI/EIT ---- */
@@ -484,44 +566,15 @@ static int handle_eit(const uint8_t *sec, size_t len, int64_t wall_ms)
             epg_put(event_id, ev_start, ev_dur, seen);
         }
 
-        /*
-         * present/following には番宣や穴埋めの数秒〜数十秒の項目が混ざる。
-         * それを放送中として採ると番組境界が細かく揺れるので、番組として
-         * 扱うのは3分以上あるものだけにする。
-         */
-        if (event_id != 0 && ev_start > 0 && ev_dur >= 180000) {
-            /*
-             * 放送中の番組は、その放送時間に現在時刻が入っているもの。
-             *
-             * present と following は別セクションで届く。following の
-             * セクションには「次の番組」しか入っていないので、時刻で
-             * 判定すれば一致しない。以前は「今より後に始まる一番早い
-             * イベント」を採るフォールバックがあり、following セクションが
-             * 届くたびに次番組へ飛んでいた（名前が1番組ずれ、区切りも
-             * 1番組早くなる）。時刻が一致しないものは採らない。
-             */
-            if (wall_ms > 0 && wall_ms >= ev_start &&
-                wall_ms < ev_start + ev_dur) {
-                if (!found_current) {
-                    best_event = event_id;
-                    best_start = ev_start;
-                    best_dur = ev_dur;
-                    best_desc = i + 12;
-                    best_desc_len = desc_len;
-                    found_current = 1;
-                }
-                /*
-                 * 走査は続ける。同じセクションに後続イベントの名前も
-                 * 載っているので、名前キャッシュに拾わせる。
-                 */
-            }
-            /*
-             * 時刻が一致しないイベントは採らない。以前は起動直後に限り
-             * 最初に見えたイベントを仮採用していたが、present セクションが
-             * 稀にしか届かない放送では following（次の番組）を拾ったまま
-             * 次の切替まで残ってしまう。スケジュール表からも現在番組を
-             * 引けるので、暫定採用はしない。
-             */
+        /* 開始時刻だけで選び、時刻外の following イベントは仮採用しない。
+         * 走査は続け、後続イベントの名前もキャッシュに拾わせる。 */
+        if (!found_current && event_at(event_id, ev_start, ev_dur, wall_ms)) {
+            best_event = event_id;
+            best_start = ev_start;
+            best_dur = ev_dur;
+            best_desc = i + 12;
+            best_desc_len = desc_len;
+            found_current = 1;
         }
         if (next <= i)
             break;
@@ -579,6 +632,11 @@ static int handle_eit(const uint8_t *sec, size_t len, int64_t wall_ms)
 
 /* ---- 入力 ---- */
 
+static int actual_eit(uint8_t table_id)
+{
+    return table_id == 0x4e || (table_id >= 0x50 && table_id <= 0x5f);
+}
+
 /* PAT/EIT とロゴは同じセクション再構成を使う。1パケットに複数あっても
  * すべて呼ばれ、次の PUSI の pointer_field に入った前セクションの末尾も届く。 */
 static void program_section(void *ctx, uint16_t pid, const uint8_t *sec, size_t slen)
@@ -586,8 +644,7 @@ static void program_section(void *ctx, uint16_t pid, const uint8_t *sec, size_t 
     const char *state_path = ctx;
     if (pid == 0 && sec[0] == 0x00) {
         handle_pat(sec, slen);
-    } else if (pid == EIT_PID &&
-               (sec[0] == 0x4e || (sec[0] >= 0x50 && sec[0] <= 0x5f))) {
+    } else if (pid == EIT_PID && actual_eit(sec[0])) {
         /* present/following とスケジュール表の両方から、時刻が一致する
          * 現在番組だけを採る。選択と名前の方針は handle_eit に集約する。 */
         struct timespec ts;
@@ -596,6 +653,8 @@ static void program_section(void *ctx, uint16_t pid, const uint8_t *sec, size_t 
         int changed = handle_eit(sec, slen, wall);
         if (changed && g_last.valid) {
             state_write(state_path, &g_last);
+            if (g_metadata_io_failed)
+                return;
             fprintf(stderr,
                     "eit_watch: service=%d event=%d start=%lld dur=%lld "
                     "continues=%d stops=%d name=%s\n",
@@ -604,6 +663,88 @@ static void program_section(void *ctx, uint16_t pid, const uint8_t *sec, size_t 
                     (long long)g_last.duration_ms,
                     g_last.continues, g_last.stops, g_last.name);
         }
+    }
+}
+
+/* Next event offset, or zero for a truncated event or descriptor. The end
+ * excludes the CRC; neither the event header nor its descriptors may cross it. */
+static size_t eit_event_end(const uint8_t *sec, size_t i, size_t end)
+{
+    if (end - i < 12)
+        return 0;
+    size_t desc_len = ((size_t)(sec[i + 10] & 0x0f) << 8) | sec[i + 11];
+    if (desc_len > end - i - 12)
+        return 0;
+    size_t next = i + 12 + desc_len;
+    for (size_t j = i + 12; j < next; j += 2u + sec[j + 1])
+        if (next - j < 2 || sec[j + 1] > next - j - 2)
+            return 0;
+    return next;
+}
+
+static int valid_bcd(const uint8_t *p, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        if ((p[i] >> 4) > 9 || (p[i] & 0x0f) > 9)
+            return 0;
+    return 1;
+}
+
+/* Keep the event-time acceptance identical for explicit and inspected EIT. */
+static int eit_event_time(const uint8_t *event, int64_t *start_ms, int64_t *duration_ms)
+{
+    static const uint8_t undefined[] = {0xff, 0xff, 0xff, 0xff, 0xff};
+    const uint8_t *start = event + 2, *duration = event + 7;
+    *start_ms = -1;
+    *duration_ms = bcd_duration_ms(duration);
+    if (memcmp(duration, undefined, 3) != 0 && (!valid_bcd(duration, 3) || *duration_ms < 0))
+        return 0;
+    if (memcmp(start, undefined, 5) == 0)
+        return 1;
+    *start_ms = mjd_bcd_to_ms(start);
+    return valid_bcd(start + 2, 3) && *start_ms != -1;
+}
+
+static int eit_loop_valid(const uint8_t *sec, size_t len)
+{
+    if (sec[12] < sec[6] || sec[12] > sec[7])
+        return 0;
+    for (size_t i = 14, end = len - 4; i < end; ) {
+        size_t next = eit_event_end(sec, i, end);
+        int64_t start, duration;
+        if (!next || !eit_event_time(sec + i, &start, &duration))
+            return 0;
+        i = next;
+    }
+    return 1;
+}
+
+/* Explicit mode uses the same EIT handler with an extra PAT identity gate. */
+typedef struct {
+    const char *state_path;
+    ts_section_slot *eit;
+    LivePat pat;
+} SelectedProgram;
+
+static void selected_section(void *ctx, uint16_t pid, const uint8_t *sec, size_t len)
+{
+    SelectedProgram *out = ctx;
+    if (pid == 0 && sec[0] == 0x00) {
+        /* The demux validates the CRC for long sections. A wrongly marked
+         * short PAT may revoke evidence only if its CRC also checks out. */
+        if (!(sec[1] & 0x80) && ts_crc32_mpeg(sec, len) != 0)
+            return;
+        if (live_pat_section(&out->pat, sec, len, g_target_sid)) {
+            reset_selected_metadata(out->state_path);
+            out->eit->length = 0;  /* No EIT section may span PAT snapshots. */
+        }
+        out->eit->used = out->pat.ready && !g_metadata_disabled;
+        g_service_id = out->eit->used ? g_target_sid : -1;
+    } else if (pid == EIT_PID && !g_metadata_disabled && actual_eit(sec[0]) && len >= 18 &&
+               current_long_section(sec, len) && ((sec[3] << 8) | sec[4]) == g_target_sid &&
+               ((sec[8] << 8) | sec[9]) == out->pat.ts_id && eit_loop_valid(sec, len)) {
+        program_section((void *)out->state_path, pid, sec, len);
+        stop_selected_on_io_error(out->state_path);
     }
 }
 
@@ -652,8 +793,234 @@ static void logos_flush(void)
     }
 }
 
+/* ---- Offline inspection: no live globals, file paths, or clock ---- */
+
+#define INSPECT_MAX_BYTES (32u * 1024u * 1024u)
+
+typedef struct {
+    int service_id;
+    int64_t at_ms;
+    PatSnapshot pat;
+    int event_id, network_id;
+    int64_t event_start_ms, event_duration_ms;
+    uint8_t eit_seen[17][256];  /* P/F + 16 schedule tables, indexed by section number. */
+    int conflict;
+} InspectService;
+
+static int inspect_fail(void)
+{
+    fputs("eit_watch: service inspection failed\n", stderr);
+    return 1;
+}
+
+static int decimal(const char *s, int64_t max, int64_t *out)
+{
+    if (!*s)
+        return 0;
+    int64_t n = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9' || n > (max - (*s - '0')) / 10)
+            return 0;
+        n = 10 * n + (*s - '0');
+    }
+    *out = n;
+    return 1;
+}
+
+static void inspect_pat(InspectService *out, const uint8_t *sec, size_t len)
+{
+    /* As in live mode, ignore future PATs and require a valid CRC even if
+     * the section has falsely marked short syntax. The demux checks long ones. */
+    if ((len >= 10 && !(sec[5] & 1)) ||
+        (!(sec[1] & 0x80) && ts_crc32_mpeg(sec, len) != 0))
+        return;
+
+    PatSection s;
+    if (!pat_decode(sec, len, out->service_id, &s) || !pat_record(&out->pat, &s))
+        out->conflict = 1;
+}
+
+static void inspect_eit(InspectService *out, const uint8_t *sec, size_t len)
+{
+    if (!out->pat.initialized || out->pat.pmt_pid < 0 || len < 18 ||
+        ((sec[3] << 8) | sec[4]) != out->service_id ||
+        ((sec[8] << 8) | sec[9]) != out->pat.ts_id || sec[12] < sec[6] || sec[12] > sec[7])
+        return;
+
+    int event_id = 0, conflict = 0;
+    int64_t event_start_ms = 0, event_duration_ms = 0;
+    const size_t end = len - 4;
+    for (size_t i = 14; i < end; ) {
+        size_t next = eit_event_end(sec, i, end);
+        if (!next)
+            return;
+        int64_t start_ms, dur_ms;
+        if (!eit_event_time(sec + i, &start_ms, &dur_ms))
+            return;
+        if (start_ms != -1) {
+            int id = (sec[i] << 8) | sec[i + 1];
+            if (event_at(id, start_ms, dur_ms, out->at_ms)) {
+                if (event_id && (event_id != id || event_start_ms != start_ms ||
+                                 event_duration_ms != dur_ms))
+                    conflict = 1;
+                event_id = id;
+                event_start_ms = start_ms;
+                event_duration_ms = dur_ms;
+            }
+        }
+        i = next;
+    }
+
+    /* Commit only after validating the entire event loop and its descriptors. */
+    int network_id = (sec[10] << 8) | sec[11];
+    int table = sec[0] == 0x4e ? 0 : sec[0] - 0x50 + 1;
+    int version = (sec[5] >> 1) & 0x1f;
+    uint8_t *seen = &out->eit_seen[table][sec[6]];
+    uint8_t mark = (uint8_t)(1 + 2 * version + (event_id != 0));
+    if (conflict || (*seen && *seen != mark) ||
+        (out->network_id >= 0 && out->network_id != network_id) ||
+        (event_id && out->event_id && (out->event_id != event_id ||
+                                      out->event_start_ms != event_start_ms ||
+                                      out->event_duration_ms != event_duration_ms))) {
+        out->conflict = 1;
+        return;
+    }
+    *seen = mark;
+    out->network_id = network_id;
+    if (event_id) {
+        out->event_id = event_id;
+        out->event_start_ms = event_start_ms;
+        out->event_duration_ms = event_duration_ms;
+    }
+}
+
+static void inspect_section(void *ctx, uint16_t pid, const uint8_t *sec, size_t len)
+{
+    InspectService *out = ctx;
+    if (pid == 0 && sec[0] == 0x00)
+        inspect_pat(out, sec, len);
+    else if (pid == EIT_PID && actual_eit(sec[0]) && current_long_section(sec, len))
+        inspect_eit(out, sec, len);
+}
+
+/* A PSI payload without PUSI may finish an open section, not start another. */
+static int psi_continuation(const ts_section_slot *slot, const uint8_t *p, size_t len)
+{
+    if (!slot->length)
+        return 1;
+    size_t total = slot->total;
+    if (slot->length < 3) {
+        size_t header = 3 - slot->length;
+        if (len < header)
+            return 1;
+        size_t hi = slot->length == 2 ? slot->buf[1] : p[0];
+        total = 3 + ((hi & 0xf) << 8) + p[header - 1];
+    }
+    for (size_t i = total - slot->length; i < len; i++)
+        if (p[i] != 0xff)
+            return 0;
+    return 1;
+}
+
+/* Check PSI framing before handing the packet to the section assembler.
+ * The inspector rejects a damaged snapshot; explicit live mode ignores the
+ * damaged packet for metadata only. Neither changes the original TS bytes. */
+static int guarded_psi_packet(ts_demux *demux, int cc[2], const uint8_t *p,
+                              int accept_eit, ts_section_cb cb, void *ctx)
+{
+    unsigned control = (p[3] >> 4) & 3u;
+    if (p[0] != 0x47 || control == 0 || (control == 2 && p[4] != 183) ||
+        (control == 3 && p[4] > 182)) {
+        demux->slots[0].length = demux->slots[1].length = 0;
+        return 0;
+    }
+    unsigned pid = ((p[1] & 0x1f) << 8) | p[2];
+    if (pid != 0 && pid != EIT_PID)
+        return 1;
+
+    int payload = control != 2;
+    size_t start = control == 3 ? 5u + p[4] : 4u;
+    int pusi = (p[1] & 0x40) != 0;
+    int clear = !(p[1] & 0x80) && !(p[3] & 0xc0);
+    int slot = pid == EIT_PID;  /* Registration order: PAT, then EIT. */
+    if (payload && pusi && clear && p[start] >= TS_PACKET - start - 1) {
+        demux->slots[slot].length = 0;
+        return 0;
+    }
+    if (slot && !accept_eit)
+        return 1;
+
+    /* Never splice a partially collected section over a continuity break. */
+    int this_cc = p[3] & 0x0f;
+    if ((payload && cc[slot] >= 0 && this_cc != ((cc[slot] + 1) & 0x0f)) ||
+        ((control & 2) && p[4] && (p[5] & 0x80)))
+        demux->slots[slot].length = 0;
+    if (payload) {
+        cc[slot] = this_cc;
+        if (!pusi && clear &&
+            !psi_continuation(&demux->slots[slot], p + start, TS_PACKET - start)) {
+            demux->slots[slot].length = 0;
+            return 0;
+        }
+    }
+    ts_demux_feed(demux, p, TS_PACKET, cb, ctx);
+    return 1;
+}
+
+static int inspect_service(int argc, char **argv)
+{
+    int64_t sid, at_ms;
+    if (argc != 5 || strcmp(argv[3], "--at-ms") ||
+        !decimal(argv[2], 65535, &sid) || sid == 0 || !decimal(argv[4], INT64_MAX, &at_ms))
+        return inspect_fail();
+
+    InspectService out = {.service_id = (int)sid, .at_ms = at_ms, .network_id = -1};
+    ts_demux demux;
+    ts_demux_init(&demux);
+    ts_demux_add(&demux, 0);
+    ts_demux_add(&demux, EIT_PID);
+    int cc[2] = {-1, -1};
+    uint8_t in[TS_PACKET * 128];
+    size_t total = 0, have = 0;
+    for (;;) {
+        size_t want = sizeof(in) - have;
+        size_t remaining = INSPECT_MAX_BYTES + 1u - total;  /* One byte to detect overflow. */
+        if (want > remaining)
+            want = remaining;
+        ssize_t n = read(STDIN_FILENO, in + have, want);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return inspect_fail();
+        if (n == 0)
+            break;
+        total += (size_t)n;
+        if (total > INSPECT_MAX_BYTES)
+            return inspect_fail();
+        have += (size_t)n;
+        size_t done = have - have % TS_PACKET;
+        for (size_t i = 0; i < done; i += TS_PACKET)
+            if (!guarded_psi_packet(&demux, cc, in + i, out.pat.initialized && out.pat.pmt_pid >= 0,
+                                    inspect_section, &out) || out.conflict)
+                return inspect_fail();
+        have -= done;
+        memmove(in, in + done, have);
+    }
+    /* A missing PAT section could hide a second mapping for the target. */
+    if (have || !out.event_id || out.pat.remaining)
+        return inspect_fail();
+
+    if (printf("{\"service_id\":%d,\"pmt_pid\":%d,\"network_id\":%d,\"ts_id\":%d,\"event_id\":%d}\n",
+               out.service_id, out.pat.pmt_pid, out.network_id, out.pat.ts_id, out.event_id) < 0 ||
+        fflush(stdout) == EOF)
+        return inspect_fail();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--inspect-service"))
+        return inspect_service(argc, argv);
     const char *state_path = "/dev/shm/pix/program.txt";
     g_epg_path = "/dev/shm/pix/epg.json";
     for (int i = 1; i < argc; i++) {
@@ -665,10 +1032,25 @@ int main(int argc, char **argv)
             g_logo_dir = argv[++i];
         else if (!strcmp(argv[i], "--logo-debug"))
             g_logo_debug = 1;
+        else if (!strcmp(argv[i], "--service-id")) {
+            int64_t sid;
+            if (g_target_sid || i + 1 == argc || !decimal(argv[++i], 65535, &sid) || sid == 0) {
+                fputs("eit_watch: --service-id requires one decimal SID (1-65535)\n", stderr);
+                return 2;
+            }
+            g_target_sid = (int)sid;
+        } else if (!strcmp(argv[i], "--inspect-service") || !strcmp(argv[i], "--at-ms"))
+            return inspect_fail();
         else {
             fprintf(stderr, "usage: %s [--state PATH] [--epg PATH] [--logo-dir DIR] [--logo-debug]\n", argv[0]);
             return 2;
         }
+    }
+
+    if (g_target_sid && (!strcmp(state_path, g_epg_path) ||
+        metadata_uses_tmp(state_path, g_epg_path) || metadata_uses_tmp(g_epg_path, state_path))) {
+        fputs("eit_watch: --service-id requires distinct state and EPG outputs and .tmp paths\n", stderr);
+        return 2;
     }
 
     if (g_logo_dir && g_logo_dir[0]) {
@@ -687,8 +1069,18 @@ int main(int argc, char **argv)
     ts_demux_init(&program_demux);
     ts_demux_add(&program_demux, 0);
     ts_demux_add(&program_demux, EIT_PID);
-
-    load_state(state_path);
+    ts_section_cb callback = program_section;
+    void *ctx = (void *)state_path;
+    SelectedProgram selected = {.state_path = state_path, .eit = &program_demux.slots[1]};
+    int selected_cc[2] = {-1, -1};
+    if (g_target_sid) {
+        selected.eit->used = 0;  /* Do not assemble EIT before a complete matching PAT. */
+        callback = selected_section;
+        ctx = &selected;
+        reset_selected_metadata(state_path);
+    } else {
+        load_state(state_path);
+    }
     fprintf(stderr, "eit_watch: ready event-offset=14 state=%s epg=%s (previous=%s)\n",
             state_path, g_epg_path, g_last.valid ? g_last.name : "-");
 
@@ -724,9 +1116,15 @@ int main(int argc, char **argv)
             wrote += (size_t)w;
         }
 
-        ts_demux_feed(&program_demux, in, done, program_section, (void *)state_path);
+        if (g_target_sid) {
+            for (size_t i = 0; i < done; i += TS_PACKET)
+                guarded_psi_packet(&program_demux, selected_cc, in + i, selected.eit->used, callback, ctx);
+        } else {
+            ts_demux_feed(&program_demux, in, done, callback, ctx);
+        }
 
         epg_flush(0);
+        stop_selected_on_io_error(state_path);
 
         if (g_cdt) {
             cdt_collector_feed(g_cdt, in, done);
@@ -751,9 +1149,10 @@ int main(int argc, char **argv)
     }
     logos_flush();
     epg_flush(1);
+    stop_selected_on_io_error(state_path);
     if (g_cdt) {
         cdt_collector_free(g_cdt);
         free(g_cdt);
     }
-    return 0;
+    return g_metadata_io_failed ? 1 : 0;
 }

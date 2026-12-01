@@ -57,7 +57,23 @@ static ProgramInfo g_program;
 static int g_have_program;
 static time_t g_last_boundary_at;
 static uint32_t g_last_events[4];
-static int g_last_event_count;
+
+/* Zero is not an event ID. Retain only the four most recent boundaries. */
+static int recent_event(uint32_t event)
+{
+    if (!event)
+        return 0;
+    for (size_t i = 0; i < sizeof(g_last_events) / sizeof(g_last_events[0]); i++)
+        if (event == g_last_events[i])
+            return 1;
+    return 0;
+}
+
+static void remember_event(uint32_t event)
+{
+    memmove(g_last_events + 1, g_last_events, sizeof(g_last_events) - sizeof(g_last_events[0]));
+    g_last_events[0] = event;
+}
 
 /*
  * 「別の番組になったか」だけを判断する。
@@ -690,12 +706,7 @@ int main(int argc, char **argv)
                     }
                 }
 
-                int recent = name_update ? 1 : 0;
-                if (same_program)
-                    recent = 1;
-                for (int k = 0; k < g_last_event_count && !recent; k++)
-                    if (g_last_events[k] == cur.event_id)
-                        recent = 1;
+                int recent = same_program || recent_event(cur.event_id);
                 /*
                  * 別イベントに見える切り替わりは、番組が本当に変わったのか
                  * EIT の揺れなのかを後から確かめられるよう、根拠を残す。
@@ -726,9 +737,8 @@ int main(int argc, char **argv)
                                                          sizeof(name_box));
                         if (name_len > 0)
                             buf_append(&frag, name_box, name_len);
-                        g_last_events[g_last_event_count % 4] = g_program.event_id;
                         if (g_have_program)
-                            g_last_event_count++;
+                            remember_event(g_program.event_id);
                         g_program = cur;
                         g_have_program = 1;
                         fprintf(stderr, "stb_linux_pipe: boundary service=%d event=%d name=%s\n",

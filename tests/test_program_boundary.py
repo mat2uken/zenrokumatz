@@ -229,6 +229,27 @@ class BoundaryDecisionTests(unittest.TestCase):
         self.assertEqual(result.stdout.count(":same:1"), 4)
         self.assertEqual(result.stdout.count(":changed:1"), 4)
 
+    def test_recent_history_retains_only_four_completed_boundaries(self):
+        source = Path(self.tmp.name) / "recent.c"
+        source.write_text(
+            "#include <stdint.h>\n#include <string.h>\n#include <assert.h>\n"
+            + extract(STREAMER.read_text(), "static uint32_t g_last_events[4];",
+                      "/*\n * 「別の番組になったか」")
+            + "\nint main(void) {\n"
+              "  assert(!recent_event(0) && !recent_event(100));\n"
+              "  for (uint32_t event = 100; event < 112; ++event) {\n"
+              "    remember_event(event);\n"
+              "    for (uint32_t probe = 99; probe <= event + 1; ++probe)\n"
+              "      assert(recent_event(probe) == (probe >= 100 && probe <= event && event - probe < 4));\n"
+              "  }\n"
+              "  return 0;\n"
+              "}\n"
+        )
+        binary = source.with_suffix("")
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        "-o", str(binary), str(source)], check=True, timeout=10)
+        subprocess.run([str(binary)], check=True, timeout=10)
+
 
 class EitMarkerTests(unittest.TestCase):
     @classmethod
@@ -238,8 +259,7 @@ class EitMarkerTests(unittest.TestCase):
         base = Path(cls.tmp.name)
         text = EIT.read_text()
         parts = [
-            extract(text, "static int64_t mjd_bcd_to_ms(", "static int64_t bcd_duration_ms(")
-            + extract(text, "static int64_t bcd_duration_ms(", "/* ---- PSI/EIT ---- */"),
+            extract(text, "static int64_t mjd_bcd_to_ms(", "/* ---- PSI/EIT ---- */"),
             extract(text, "/* PAT から最初の実プログラム",
                     "/*\n * 再起動すると g_last が空になり"),
             extract(text, "static int handle_eit(", "/* ---- 入力 ---- */"),
