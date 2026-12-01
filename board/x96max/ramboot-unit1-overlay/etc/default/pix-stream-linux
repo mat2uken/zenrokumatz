@@ -27,3 +27,7 @@ PIX_LOGO_WEEKLY=1
 PIX_LOGO_WEEKLY_DAY=1
 PIX_LOGO_WEEKLY_HOUR=4
 PIX_LOGO_WEEKLY_WAIT=900
+
+# 1seg を落とすための -map -0:p:<id> は使わない。この指定があると ffmpeg の
+# 入力選択が先頭の 1seg(H.264) に変わり、フルセグ(MPEG-2 1440x1080/29.97)を
+# 選ばずに停止する（2026-12-01 実機確認）。フルセグは既定選択で得られる。
