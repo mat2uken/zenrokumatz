@@ -1,0 +1,7 @@
+"""The single fixed MBR/FAT boot region used by X96 candidate and boot checks."""
+
+SECTOR_BYTES = 512
+PARTITION_START = 2048
+FAT_SECTORS = 262144
+FAT_BYTES = FAT_SECTORS * SECTOR_BYTES
+FAT_OFFSET = PARTITION_START * SECTOR_BYTES

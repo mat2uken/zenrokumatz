@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
-"""Stop X96Max autoboot and start disk Linux or full RAM-root Linux.
+"""Render unverified X96Max RAM-boot candidates without opening UART.
 
-Catch the UART U-Boot prompt, load each file with confirmation, then hand over
-to the kernel log. Disk boot uses SD; RAM boot uses unit1 SD/2GiB, unit2
-USB/4GiB or unit3 SD/DT295. Units 1 and 2 can instead load their files by TFTP.
-RAM boot also checks the firmware board identity before loading a unit-specific
-DTB; unit 3 picks its DTB from that identity.
-
-Nothing is saved to the environment: these settings live in RAM only.
-
-Usage:
-  uboot_boot_linux.py [--dev /dev/cu.usbserial-0001] [--wait 180] [--log FILE]
-  uboot_boot_linux.py --dev /dev/cu.usbserial-01025FCC --ramboot [--unit 2] [--tftp-server IPv4]
+The CLI cannot execute live RAM or disk boot. Shared serial helpers are
+available for other tools, but do not certify a unit, medium, or artifact.
 """
 import argparse
+import ipaddress
 import os
 import re
 import select
@@ -22,31 +14,10 @@ import termios
 import time
 import tty
 
-UBOOT_PROMPT = re.compile(r"(?:=>|([A-Za-z0-9_.\-]{3,})#)\s*$")
-# The box also brings up Android, whose root shell looks similar but has a
-# path before the '#'. Rebooting from there goes back through U-Boot.
-# Android's console shell prompt is "console:/ #" when rooted and
-# "console:/ $" otherwise; both must be recognized, or the box is left
-# running Android and never passes through U-Boot again.
-ANDROID_SHELL = re.compile(r"console:/\s*[#$]\s*$")
+from x96_fleet import get_unit, load_fleet
 
-# From board/x96max/uboot-manual.txt. The inspection commands (version,
-# printenv, help) are left out; the rest is what the board needs.
-SETUP = [
-    "setenv sddev 0",
-    "setenv kernel_addr_r 0x01080000",
-    "setenv fdt_addr_r 0x08000000",
-    "setenv dtb_mem_addr 0x08000000",
-    "setenv fdtaddr 0x08000000",
-    "mmc dev ${sddev}",
-    "mmc rescan",
-    "fatls mmc ${sddev}:1",
-    "fatload mmc ${sddev}:1 ${kernel_addr_r} Image",
-    "fatload mmc ${sddev}:1 ${fdt_addr_r} meson-g12a-x96-max-p.dtb",
-    "setenv bootargs 'console=ttyAML0,115200n8 earlycon "
-    "root=PARTUUID=96320001-02 rootfstype=ext4 rootwait rw'",
-]
-BOOT = "booti ${kernel_addr_r} - ${fdt_addr_r}"
+UBOOT_PROMPT = re.compile(r"(?:=>|([A-Za-z0-9_.-]{3,})#)\s*$")
+ANDROID_SHELL = re.compile(r"console:/\s*[#$]\s*$")
 
 # The loaders print these when they could not read the card. Continuing would
 # start the kernel from whatever happens to be in RAM.
@@ -57,90 +28,63 @@ FAILURES = ("** Bad device", "Wrong Image Format", "ERROR: can't get", "Failed t
             "Wrong Ramdisk Image Format", "Ramdisk image is corrupt or invalid")
 
 
-RAMBOOT_BOARDS = {1: "g12a_u212_2g", 2: "g12a_u211_4g", 3: "g12a_u212_v1"}
-# Unit 3 accepts either board revision: the ePHY board (u211) needs the
-# external-PHY DTB and the internal-PHY board (u212) the standard one.
-# This U-Boot names the board in its prompt (g12a_u212_v1#) and in aml_dt,
-# and prints aml_dt as soc/platform/variant (sm1 ac213 4g). The DTBs are only
-# built for the SoC-level identity (g12a/sm1), so an exact DTB match is not
-# possible; the gate proves the unit is not the other two units' boards.
-UNIT3_DTBS = {"u211": "meson-g12a-x96-max-p-ephy-4g.dtb",
-              "u212": "meson-g12a-x96-max-p.dtb"}
-RAMBOOT_BOARDS_ANY = {3: tuple(UNIT3_DTBS)}
+def _ramboot_profile(unit):
+    if type(unit) is not int or not 1 <= unit:
+        raise ValueError("RAM boot requires an explicit unit number")
+    fleet = load_fleet()
+    row = get_unit(fleet, f"unit{unit}")
+    return row, fleet["boards"][row["board"]]
 
 
 def ramboot_board_matches(text, unit):
-    expected = RAMBOOT_BOARDS.get(unit)
-    if expected is None:
+    """Accept exactly one full aml_dt assignment, never a prompt name."""
+    try:
+        row, _ = _ramboot_profile(unit)
+    except (OSError, ValueError):
         return False
-    accepted = RAMBOOT_BOARDS_ANY.get(unit)
-    if accepted is None:
-        return re.search(r"(?:^|\n)aml_dt=" + re.escape(expected) + r"\r?(?:\n|$)", text) is not None
-    return any(re.search(re.escape(board), text) for board in accepted)
+    # Only CRLF framing is ignored; preserve every character of the assignment.
+    # A second, even malformed, assignment makes the result ambiguous.
+    lines = [line.removesuffix("\r") for line in text.split("\n")
+             if re.match(r"^[ \t]*aml_dt(?:[= \t]|\r?$)", line)]
+    return lines == [f"aml_dt={row['aml_dt']}"]
 
 
-def ramboot_setup(server=None, ipaddr=None, unit=2, usb=False):
-    """Full RAM boot; unit 1 SD/2GiB, unit 2 USB/4GiB, unit 3 SD/DT295. Never saveenv."""
-    if unit not in RAMBOOT_BOARDS:
-        raise ValueError("RAM boot unit must be 1, 2 or 3")
-    dtb = "meson-g12a-x96-max-p.dtb" if unit == 1 else "meson-g12a-x96-max-p-ephy-4g.dtb"
+def ramboot_setup(server=None, ipaddr=None, unit=None, usb=False):
+    """Build RAM-boot commands for an explicit unit; this does not run them."""
+    row, board = _ramboot_profile(unit)
+    uboot = board["uboot"]
+    if server is not None and usb:
+        raise ValueError("--tftp-server and --usb are mutually exclusive")
+    if server is None and ipaddr is not None:
+        raise ValueError("--ipaddr requires --tftp-server")
+
+    dtb = board["dtb"]
     setup = [
         "printenv aml_dt",
         "setenv kernel_addr_r 0x01080000", "setenv fdt_addr_r 0x08000000",
         "setenv dtb_mem_addr 0x08000000", "setenv fdtaddr 0x08000000",
         "setenv ramdisk_addr_r 0x10000000",
     ]
-    if server:
-        # Network boot works for every unit and needs no local medium, which is
-        # what makes it the usable path when the SD card cannot be reached.
-        import ipaddress
-        server = str(ipaddress.IPv4Address(server))
-        default_ipaddr = {1: "192.168.99.109", 2: "192.168.99.123", 3: "192.168.99.56"}[unit]
-        ipaddr = str(ipaddress.IPv4Address(ipaddr or default_ipaddr))
-        setup += [f"setenv ipaddr {ipaddr}", f"setenv serverip {server}"]
-        load = "tftpboot"
-        if unit == 3:
-            # Unit 3's DTB is chosen by the board name in the U-Boot prompt, as
-            # it is for local media, since this U-Boot's aml_dt is not a DTB name.
-            setup += [f"setenv ramboot_dtb {next(iter(UNIT3_DTBS.values()))}"]
-            for board, name in UNIT3_DTBS.items():
-                setup += [f"if test \"${{board#*{board}}}\" != \"${{board}}\"; then setenv ramboot_dtb {name}; fi"]
-            setup += ["printenv ramboot_dtb"]
-            dtb = "${ramboot_dtb}"
-    elif usb:
-        # Load from a USB stick instead of the SD card. U-Boot on this board has
-        # no fatwrite and its TFTP stack cannot transmit, so a stick is the only
-        # way to swap the kernel and initramfs without removing the card.
+    if server is not None:
+        transport = "tftp"
+        usb_init = uboot["usb_init_tftp"]
+    else:
+        transport = "usb" if usb else uboot["transport"]
+        usb_init = transport == "usb" or uboot["usb_init"]
+    if usb_init:
         setup += ["usb start", "sleep 3"]
+    if transport == "tftp":
+        server = ipaddress.IPv4Address(server)
+        client = ipaddress.IPv4Address(row["ipv4"] if ipaddr is None else ipaddr)
+        setup += [f"setenv ipaddr {client}", f"setenv serverip {server}"]
+        load = "tftpboot"
+    elif transport == "usb":
         load = "fatload usb 0:1"
-        if unit == 3:
-            setup += [f"setenv ramboot_dtb {next(iter(UNIT3_DTBS.values()))}"]
-            for board, name in UNIT3_DTBS.items():
-                setup += [f"if test \"${{board#*{board}}}\" != \"${{board}}\"; then setenv ramboot_dtb {name}; fi"]
-            setup += ["printenv ramboot_dtb"]
-            dtb = "${ramboot_dtb}"
-    elif unit == 3:
-        # The U-Boot prompt names the board (g12a_u212_v1#, g12a_u211_v1#).
-        # The SD card must be powered before any FAT access is attempted, so
-        # init the slot first. This U-Boot has no "board" variable, so the
-        # caller sets it from the prompt before these commands run; without a
-        # value the internal-PHY DTB (the u212 board) is the default.
-        setup += ["printenv aml_dt", "setenv sddev 0", "mmc dev ${sddev}", "mmc rescan"]
-        setup += [f"setenv ramboot_dtb {next(iter(UNIT3_DTBS.values()))}"]
-        # Choose the DTB by substring, not by equality: this U-Boot's board
-        # name is "g12a_u212_v1", so an exact "u212" comparison never matches.
-        for board, name in UNIT3_DTBS.items():
-            setup += [f"if test \"${{board#*{board}}}\" != \"${{board}}\"; then setenv ramboot_dtb {name}; fi"]
-        setup += ["printenv board", "printenv ramboot_dtb"]
-        load = "fatload mmc ${sddev}:1"
-        dtb = "${ramboot_dtb}"
-    elif unit == 1:
+    elif transport == "mmc":
         setup += ["setenv sddev 0", "mmc dev ${sddev}", "mmc rescan"]
         load = "fatload mmc ${sddev}:1"
     else:
-        # Match the saved unit-2 recipe's cold-enumeration settling interval.
-        setup += ["usb start", "sleep 3"]
-        load = "fatload usb 0:1"
+        raise ValueError(f"unsupported RAM-boot transport: {transport!r}")
     setup += [
         f"{load} ${{kernel_addr_r}} Image",
         f"{load} ${{fdt_addr_r}} {dtb}",
@@ -201,35 +145,22 @@ class Console:
 
 
 def catch_prompt(console, wait_seconds):
-    """Spams Enter until the U-Boot prompt appears.
-
-    If Android came up instead, reboot it so the box goes through U-Boot
-    again. Returns the name of the prompt that was reached, or None.
-    """
-    start = time.time()
+    """Press Enter to catch U-Boot; return None on timeout or Android."""
+    deadline = time.time() + wait_seconds
     last = 0.0
-    rebooted = False
-    while time.time() - start < wait_seconds:
+    while True:
+        if ANDROID_SHELL.search(console.tail):
+            print("[boot] Android shell reached; stopping without reboot", file=sys.stderr)
+            return None
+        if UBOOT_PROMPT.search(console.tail):
+            return "uboot"
         now = time.time()
-        if ANDROID_SHELL.search(console.tail) and not rebooted:
-            print("[boot] Android is up; rebooting it to reach U-Boot",
-                  file=sys.stderr)
-            os.write(console.fd, b"reboot\r")
-            rebooted = True
-            console.tail = ""
-            console.pump(1.0)
-            continue
+        if not now < deadline:
+            return None
         if now - last > 0.25:
             os.write(console.fd, b"\r")
             last = now
         console.pump(0.1)
-        found = UBOOT_PROMPT.search(console.tail)
-        if found:
-            # This U-Boot uses "<board>#" (g12a_u212_v1#) as its prompt, so the
-            # prompt is the most reliable board identity on this unit.
-            console.board = found.group(1) or ""
-            return "uboot"
-    return None
 
 
 def run(console, command, timeout=25.0):
@@ -246,99 +177,33 @@ def run(console, command, timeout=25.0):
     return False
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dev", default="/dev/cu.usbserial-0001")
-    ap.add_argument("--wait", type=float, default=300.0,
-                    help="seconds to keep pressing Enter while waiting for power")
-    ap.add_argument("--log", default="/tmp/uboot-linux-boot.log")
-    ap.add_argument("--trace", type=float, default=20.0,
-                    help="seconds of kernel log to show after booti")
-    ap.add_argument("--ramboot", action="store_true", help="full RAM-root boot from the selected unit's medium")
-    ap.add_argument("--unit", type=int, choices=(1, 2, 3), default=2,
-                    help="RAM boot unit: 1=SD/2GiB, 2=USB/4GiB, 3=SD/DT295 (default 2)")
-    ap.add_argument("--tftp-server", help="load RAM-boot files from this IPv4 address instead of local media")
-    ap.add_argument("--usb", action="store_true",
-                    help="load RAM-boot files from a FAT USB stick instead of the SD card")
-    ap.add_argument("--ipaddr", help="temporary TFTP IPv4 (default: unit1 .109, unit2 .123)")
-    ap.add_argument("--dtb", help="load this DTB name instead of the unit's default "
-                                  "(for example the unit-3 diagnostic meson-g12a-x96-max-p-nousb.dtb)")
-    args = ap.parse_args()
-    if args.dtb and not args.ramboot:
-        ap.error("--dtb requires --ramboot")
-    if args.usb and not args.ramboot:
-        ap.error("--usb requires --ramboot")
-    if args.tftp_server and args.usb:
-        ap.error("--tftp-server and --usb are mutually exclusive")
-    if args.tftp_server and not args.ramboot:
-        ap.error("--tftp-server requires --ramboot")
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Render unverified RAM-boot candidates without opening UART.",
+        allow_abbrev=False,
+    )
+    ap.add_argument("--render-only", action="store_true",
+                    help="display candidates only; no live execution")
+    ap.add_argument("--ramboot", action="store_true", help="select the RAM-root candidate recipe")
+    ap.add_argument("--unit", type=int, required=True, help="explicit registered unit number")
+    transport = ap.add_mutually_exclusive_group()
+    transport.add_argument("--tftp-server", help="render loads from this TFTP server IPv4")
+    transport.add_argument("--usb", action="store_true", help="render loads from a FAT USB stick")
+    ap.add_argument("--ipaddr", help="temporary TFTP client IPv4 (default: the unit's fleet IPv4)")
+    args = ap.parse_args(argv)
+    if not args.render_only:
+        ap.error("live UART execution is disabled; use --render-only to inspect candidates")
+    if not args.ramboot:
+        ap.error("legacy disk boot is disabled; --render-only requires --ramboot")
     try:
-        setup, boot = ramboot_setup(args.tftp_server, args.ipaddr, args.unit, args.usb) if args.ramboot else (SETUP, BOOT)
-    except ValueError as exc:
+        setup, _ = ramboot_setup(args.tftp_server, args.ipaddr, args.unit, args.usb)
+    except (OSError, ValueError) as exc:
         ap.error(str(exc))
-    if args.dtb:
-        # Replace the unit's own DTB selection with one explicit file name.
-        # The boot still requires this load's byte count, so a wrong name stops
-        # before booti instead of booting stale memory.
-        setup = [command for command in setup
-                 if not command.startswith(("setenv ramboot_dtb", "if test",
-                                            "printenv board", "printenv ramboot_dtb"))]
-        position = next(i for i, command in enumerate(setup) if command.startswith("fatload ")
-                        and "${ramboot_dtb}" in command)
-        setup.insert(position, "setenv ramboot_dtb %s" % args.dtb)
-        print("[boot] DTB override: %s" % args.dtb, file=sys.stderr)
 
-    log = open(args.log, "ab", buffering=0)
-    fd = open_port(args.dev)
-    console = Console(fd, log)
-    try:
-        print("[boot] waiting for the U-Boot prompt (up to %.0fs)" % args.wait,
-              file=sys.stderr)
-        if catch_prompt(console, args.wait) != "uboot":
-            print("[boot] no prompt; the box did not reach U-Boot", file=sys.stderr)
-            return 1
-        print("[boot] prompt caught", file=sys.stderr)
-        if getattr(console, "board", ""):
-            # The prompt itself (g12a_u212_v1#) carries the board identity.
-            # U-Boot has no such variable, so define it before the setup that
-            # selects the DTB by board name.
-            print("[boot] board from prompt: %s" % console.board, file=sys.stderr)
-            if args.ramboot and args.unit == 3:
-                setup.insert(0, "setenv board %s" % console.board)
-
-        for command in setup:
-            print("[boot] %s" % command, file=sys.stderr)
-            if not run(console, command, timeout=180.0 if command.startswith(("tftpboot ", "fatload ")) else 25.0):
-                print("[boot] no prompt after: %s" % command, file=sys.stderr)
-                return 1
-            for marker in FAILURES:
-                if marker in console.tail:
-                    print("[boot] the command failed (%s); stopping" % marker,
-                          file=sys.stderr)
-                    return 1
-
-            if args.ramboot and command == "printenv aml_dt" and not ramboot_board_matches(console.tail, args.unit):
-                print("[boot] board does not match selected unit; stopping before loads", file=sys.stderr)
-                return 1
-
-            if command.startswith(("fatload ", "tftpboot ")):
-                counts = re.findall(r"(?:(\d+) bytes read|Bytes transferred = (\d+))", console.tail)
-                if not counts or not any(int(a or b) > 0 for a, b in counts):
-                    print("[boot] load has no positive byte-count confirmation; stopping", file=sys.stderr)
-                    return 1
-
-        print("[boot] %s" % boot, file=sys.stderr)
-        console.tail = ""
-        os.write(fd, (boot + "\r").encode())
-        console.pump(args.trace)
-        if "Kernel panic" in console.tail or UBOOT_PROMPT.search(console.tail):
-            print("[boot] boot failed; inspect the log", file=sys.stderr)
-            return 1
-        print("[boot] boot command sent; verify login/services in %s" % args.log, file=sys.stderr)
-        return 0
-    finally:
-        log.close()
-        os.close(fd)
+    print(f"# unit{args.unit}: unverified RAM-boot candidates; UART not opened.")
+    print("# Not certified for execution. Live aml_dt, SHA-256 and media checks are not implemented in this CLI.")
+    print(*setup, sep="\n")
+    return 0
 
 
 if __name__ == "__main__":

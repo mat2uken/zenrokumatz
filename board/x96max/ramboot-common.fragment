@@ -1,0 +1,27 @@
+# Common candidate only. The build entry supplies the locked version, fleet DTBs,
+# filtered overlay, additional kernel fragment and OS ID in a generated fragment.
+BR2_TARGET_GENERIC_HOSTNAME=""
+BR2_TARGET_GENERIC_ISSUE="X96Max_P common RAM-root candidate (not deployable)"
+BR2_INIT_NONE=y
+# BR2_INIT_BUSYBOX is not set
+# The candidate requires a real /bin/busybox and unmerged staging paths.
+# BR2_ROOTFS_MERGED_USR is not set
+# BR2_TARGET_ENABLE_ROOT_LOGIN is not set
+BR2_SYSTEM_DHCP=""
+BR2_ROOTFS_POST_BUILD_SCRIPT=""
+BR2_ROOTFS_POST_IMAGE_SCRIPT=""
+BR2_ROOTFS_POST_SCRIPT_ARGS=""
+BR2_ROOTFS_POST_FAKEROOT_SCRIPT="$(BR2_EXTERNAL_X96MAX_PATH)/board/x96max/common-rootfs-finalize.sh"
+BR2_LINUX_KERNEL_IMAGE=y
+BR2_PACKAGE_CFW=y
+BR2_PACKAGE_SIANO_TS=y
+BR2_TARGET_ROOTFS_CPIO=y
+BR2_TARGET_ROOTFS_CPIO_FULL=y
+BR2_TARGET_ROOTFS_CPIO_GZIP=y
+BR2_TARGET_ROOTFS_CPIO_UIMAGE=y
+# BR2_TARGET_ROOTFS_EXT2 is not set
+# BR2_TARGET_ROOTFS_TAR is not set
+# BR2_TARGET_ROOTFS_INITRAMFS is not set
+# BR2_PACKAGE_HOST_GENIMAGE is not set
+# BR2_PACKAGE_HOST_DOSFSTOOLS is not set
+# BR2_PACKAGE_HOST_MTOOLS is not set

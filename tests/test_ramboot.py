@@ -1,7 +1,9 @@
 """RAM-boot host checks. Optional RAMBOOT_CPIO verifies the real build artifact."""
+from contextlib import redirect_stderr, redirect_stdout
 import gzip
 import hashlib
 import importlib.util
+import io
 import os
 import socket
 from pathlib import Path
@@ -17,7 +19,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("uboot", ROOT / "tools/uboot_boot_linux.py")
 uboot = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(uboot)
+with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+    spec.loader.exec_module(uboot)
 
 
 def newc_entries(data):
@@ -43,7 +46,7 @@ def newc_entries(data):
 
 class BootCommands(unittest.TestCase):
     def test_usb_ramroot_loads_everything_before_boot(self):
-        setup, boot = uboot.ramboot_setup()
+        setup, boot = uboot.ramboot_setup(unit=2)
         loads = [c for c in setup if c.startswith("fatload ")]
         self.assertEqual(len(loads), 3)
         self.assertIn("rootfs.cpio.uboot", loads[-1])
@@ -73,8 +76,8 @@ class BootCommands(unittest.TestCase):
 
     def test_network_boot_is_unit_specific_and_touches_no_boot_media(self):
         for unit, address, dtb in (
-            (1, "192.168.99.109", "meson-g12a-x96-max-p.dtb"),
-            (2, "192.168.99.123", "meson-g12a-x96-max-p-ephy-4g.dtb"),
+            (1, "192.0.2.109", "meson-g12a-x96-max-p.dtb"),
+            (2, "192.0.2.123", "meson-g12a-x96-max-p-ephy-4g.dtb"),
         ):
             with self.subTest(unit=unit):
                 setup, boot = uboot.ramboot_setup("192.168.99.80", unit=unit)
@@ -100,15 +103,14 @@ class BootCommands(unittest.TestCase):
         setup, boot = uboot.ramboot_setup("192.168.99.25", unit=3)
         loads = [c for c in setup if c.startswith("tftpboot ")]
         self.assertEqual(len(loads), 3)
-        self.assertTrue(loads[1].endswith("${ramboot_dtb}"))
-        self.assertIn("setenv ipaddr 192.168.99.56", setup)
+        self.assertTrue(loads[1].endswith("meson-g12a-x96-max-p-sm1.dtb"))
+        self.assertIn("setenv ipaddr 192.0.2.56", setup)
         self.assertIn("setenv serverip 192.168.99.25", setup)
         joined = " ".join(setup)
         self.assertNotIn("mmc", joined)
         self.assertNotIn("fatload", joined)
-        # The DTB is still chosen by board name from the U-Boot prompt.
-        for dtb in ("meson-g12a-x96-max-p.dtb", "meson-g12a-x96-max-p-ephy-4g.dtb"):
-            self.assertIn(dtb, joined)
+        self.assertLess(setup.index("usb start"), setup.index(loads[0]))
+        self.assertNotIn("${ramboot_dtb}", joined)
         self.assertEqual(boot, "booti ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}")
 
     def test_unit3_usb_boot_needs_no_sd_card(self):
@@ -126,41 +128,56 @@ class BootCommands(unittest.TestCase):
         joined = " ".join(setup)
         self.assertNotIn("mmc", joined)
         self.assertNotIn("tftpboot", joined)
-        self.assertTrue(loads[1].endswith("${ramboot_dtb}"))
-        for dtb in ("meson-g12a-x96-max-p.dtb", "meson-g12a-x96-max-p-ephy-4g.dtb"):
-            self.assertIn(dtb, joined)
+        self.assertTrue(loads[1].endswith("meson-g12a-x96-max-p-sm1.dtb"))
+        self.assertNotIn("${ramboot_dtb}", joined)
         self.assertEqual(boot, "booti ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}")
 
     def test_board_identity_must_match_selected_unit(self):
-        for unit, board in ((1, "g12a_u212_2g"), (2, "g12a_u211_4g")):
-            self.assertTrue(uboot.ramboot_board_matches(f"aml_dt={board}\r\n", unit))
-            self.assertFalse(uboot.ramboot_board_matches(f"aml_dt={board}\r\n", 3 - unit))
-            self.assertFalse(uboot.ramboot_board_matches(f"aml_dt={board}_other\r\n", unit))
-        # Unit 3 is identified by the board name its U-Boot prints, not by an
-        # aml_dt value: this unit reports aml_dt=sm1_ac213_4g, which belongs to
-        # neither unit 1 nor unit 2.
-        for board in ("g12a_u212_v1#", "g12a_u211_v1#"):
-            self.assertTrue(uboot.ramboot_board_matches(board, 3))
-        self.assertFalse(uboot.ramboot_board_matches("aml_dt=sm1_ac213_4g", 3))
-        self.assertFalse(uboot.ramboot_board_matches("aml_dt is not defined", 1))
+        boards = {1: "g12a_u212_2g", 2: "g12a_u211_4g", 3: "sm1_ac213_4g"}
+        for observed, value in boards.items():
+            for selected in boards:
+                with self.subTest(observed=observed, selected=selected):
+                    text = f"printenv aml_dt\r\naml_dt={value}\r\ng12a_u212_v1# "
+                    self.assertEqual(uboot.ramboot_board_matches(text, selected), observed == selected)
+            self.assertTrue(uboot.ramboot_board_matches(f"aml_dt={value}", observed))
+            self.assertFalse(uboot.ramboot_board_matches(f"aml_dt={value}_other", observed))
 
-    def test_unit3_boots_sd_and_selects_dtb_from_firmware_identity(self):
+    def test_missing_malformed_or_ambiguous_board_identity_is_rejected(self):
+        correct = "aml_dt=sm1_ac213_4g"
+        for text in (
+            "", "aml_dt is not defined", "sm1_ac213_4g#", "g12a_u212_v1#", "g12a_u211_v1#",
+            "aml_dt=sm1_ac213/4g", f"banner: {correct}", f" {correct}", f"{correct} ",
+            f"{correct}\r\n{correct}\r\n",
+            f"{correct}\n aml_dt = g12a_u211_4g",
+            f"aml_dt=g12a_u212_2g\r\n{correct}\r\n",
+            f"{correct}\naml_dt is not defined",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(uboot.ramboot_board_matches(text, 3))
+
+    def test_unit3_boots_sd_with_fixed_sm1_dtb_and_usb_init(self):
         commands, boot = uboot.ramboot_setup(unit=3)
         loads = [c for c in commands if c.startswith("fatload ")]
         self.assertEqual(len(loads), 3)
         self.assertTrue(all(c.startswith("fatload mmc ${sddev}:1 ") for c in loads))
-        self.assertTrue(loads[1].endswith("${ramboot_dtb}"))
+        self.assertTrue(loads[1].endswith("meson-g12a-x96-max-p-sm1.dtb"))
         self.assertIn("mmc dev ${sddev}", commands)
+        self.assertIn("mmc rescan", commands)
+        self.assertEqual(commands.count("printenv aml_dt"), 1)
+        self.assertEqual(commands.count("usb start"), 1)
+        self.assertLess(commands.index("usb start"), commands.index(loads[0]))
         joined = " ".join(commands)
-        self.assertNotIn("usb", joined)
-        for dtb in ("meson-g12a-x96-max-p.dtb", "meson-g12a-x96-max-p-ephy-4g.dtb"):
-            self.assertIn(dtb, joined)
+        for retired in ("${ramboot_dtb}", "setenv board", "g12a-x96-max-p.dtb", "ephy-4g.dtb"):
+            self.assertNotIn(retired, joined)
         self.assertEqual(boot, "booti ${kernel_addr_r} ${ramdisk_addr_r} ${fdt_addr_r}")
 
-    def test_invalid_unit_is_rejected(self):
-        for unit in (0, 4, "1", "1; reset"):
+    def test_missing_or_invalid_unit_is_rejected(self):
+        with self.assertRaises(ValueError):
+            uboot.ramboot_setup()
+        for unit in (True, 1.0, 0, 4, "1", "1; reset"):
             with self.subTest(unit=unit), self.assertRaises(ValueError):
                 uboot.ramboot_setup(unit=unit)
+        self.assertFalse(uboot.ramboot_board_matches("aml_dt=g12a_u212_2g", 4))
 
     def test_saved_commands_fit_vendor_console(self):
         template = (ROOT / "board/x96max/ramboot-uboot.txt").read_text()
@@ -254,6 +271,84 @@ booti() { echo BOOT; exit 0; }
         with patch.object(uboot.os, "write"):
             self.assertFalse(uboot.run(console, "load", timeout=0))
         self.assertNotIn("g12a_u211_v1#", console.tail)
+
+    def test_catch_prompt_stops_on_android_without_reboot(self):
+        for prompt in ("console:/ #", "console:/ $"):
+            for already_visible in (False, True):
+                with self.subTest(prompt=prompt, already_visible=already_visible):
+                    console = uboot.Console(-1, None)
+                    if already_visible:
+                        console.tail = prompt
+                    def pump(_):
+                        console.tail = prompt
+                    with (patch.object(console, "pump", side_effect=pump) as read_serial,
+                          patch.object(uboot.os, "write") as write_serial,
+                          redirect_stderr(io.StringIO()) as err):
+                        self.assertIsNone(uboot.catch_prompt(console, 1))
+                    self.assertIn("stopping without reboot", err.getvalue())
+                    if already_visible:
+                        write_serial.assert_not_called()
+                        read_serial.assert_not_called()
+                    else:
+                        write_serial.assert_called_once_with(-1, b"\r")
+                        read_serial.assert_called_once_with(0.1)
+
+    def test_catch_prompt_still_returns_uboot_without_selecting_a_board(self):
+        console = uboot.Console(-1, None)
+        def pump(_):
+            console.tail = "U-Boot banner\r\ng12a_u212_v1# "
+        with patch.object(console, "pump", side_effect=pump), patch.object(uboot.os, "write"):
+            self.assertEqual(uboot.catch_prompt(console, 1), "uboot")
+        self.assertFalse(hasattr(console, "board"))
+
+    def test_cli_renders_unit3_candidates_without_opening_or_writing_uart(self):
+        for transport, load, net_args in (
+            ("SD", "fatload mmc ${sddev}:1", []),
+            ("TFTP", "tftpboot", ["--tftp-server", "192.168.99.80"]),
+        ):
+            with self.subTest(transport=transport):
+                argv = ["--render-only", "--ramboot", "--unit", "3", *net_args]
+                with (patch.object(uboot, "open_port") as open_port,
+                      patch.object(uboot.os, "open") as os_open,
+                      patch.object(uboot.os, "write") as os_write,
+                      redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(uboot.main(argv), 0)
+                open_port.assert_not_called()
+                os_open.assert_not_called()
+                os_write.assert_not_called()
+                text = output.getvalue()
+                for expected in ("unverified", "Not certified", "SHA-256", "media checks",
+                                 "printenv aml_dt", "usb start",
+                                 f"{load} ${{fdt_addr_r}} meson-g12a-x96-max-p-sm1.dtb"):
+                    self.assertIn(expected, text)
+                self.assertNotIn("booti", text)
+                self.assertNotIn("saveenv", text)
+
+    def test_cli_rejects_invalid_or_old_arguments_without_opening_uart(self):
+        for argv in (
+            [], ["--ramboot", "--unit", "3"], ["--render-only", "--unit", "3"],
+            ["--render-only", "--ramboot"], ["--render", "--ramboot", "--unit", "3"],
+            ["--render-only", "--ramboot", "--unit", "0"],
+            ["--render-only", "--ramboot", "--unit", "3", "--dtb", "other.dtb"],
+            ["--render-only", "--ramboot", "--unit", "3", "--dev", "/dev/unopened"],
+            ["--dev", "/dev/unopened", "--wait", "0", "--log", "no.log"],
+            ["--render-only", "--ramboot", "--unit", "3", "--ipaddr", "192.0.2.80"],
+            ["--render-only", "--ramboot", "--unit", "3", "--tftp-server", "::1"],
+            ["--render-only", "--ramboot", "--unit", "3", "--tftp-server", "192.168.99.80", "--usb"],
+        ):
+            with self.subTest(argv=argv):
+                with (patch.object(uboot, "open_port") as open_port,
+                      patch.object(uboot.os, "open") as os_open,
+                      patch.object(uboot.os, "write") as os_write,
+                      self.assertRaises(SystemExit) as error,
+                      redirect_stdout(io.StringIO()) as output,
+                      redirect_stderr(io.StringIO())):
+                    uboot.main(argv)
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(output.getvalue(), "")
+                open_port.assert_not_called()
+                os_open.assert_not_called()
+                os_write.assert_not_called()
 
     def test_load_failure_markers(self):
         self.assertIn("No partition table", uboot.FAILURES)
@@ -480,132 +575,35 @@ if __name__ == "__main__":
 
 
 class CollectBootTool(unittest.TestCase):
-    """Collecting the boot state must work even when the box says nothing.
-
-    The console and the network both stop after usb start, so the SD snapshot is
-    the fallback. That path has to mount the card and read the file, and it must
-    report clearly when the file is absent.
-    """
-
-    @classmethod
-    def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location(
-            "collector", Path(__file__).resolve().parents[1] / "tools/collect-boot.py")
-        cls.tool = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.tool)
-
-    def test_reports_a_missing_snapshot_without_raising(self):
+    def test_text_input_only(self):
         with tempfile.TemporaryDirectory() as directory:
-            volume = Path(directory)
-            with patch.object(subprocess, "run",
-                              return_value=subprocess.CompletedProcess([], 0, "", "")):
-                with patch.object(self.tool, "plistlib") as fake:
-                    fake.loads.return_value = {"MountPoint": str(volume)}
-                    self.assertIsNone(self.tool.read_from_card("/dev/disk99"))
+            log = Path(directory) / "netdiag.txt"
+            log.write_text("carrier: 0\noperstate: down\n")
+            result = subprocess.run([sys.executable, "-B", str(ROOT / "tools/collect-boot.py"),
+                                     "--log", str(log)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("operstate: down", result.stdout)
 
-    def test_prints_the_snapshot_when_present(self):
-        import contextlib, io
+
+class RetiredOperations(unittest.TestCase):
+    def test_legacy_mutating_entry_points_fail_without_transport(self):
         with tempfile.TemporaryDirectory() as directory:
-            volume = Path(directory)
-            (volume / "netdiag.txt").write_text("carrier: 0\noperstate: down\n")
-            with patch.object(subprocess, "run",
-                              return_value=subprocess.CompletedProcess([], 0, "", "")):
-                with patch.object(self.tool, "plistlib") as fake:
-                    fake.loads.return_value = {"MountPoint": str(volume)}
-                    buffer = io.StringIO()
-                    with contextlib.redirect_stdout(buffer):
-                        text = self.tool.read_from_card("/dev/disk99", keep=True)
-            self.assertIn("operstate: down", text)
-            self.assertIn("operstate: down", buffer.getvalue())
-
-
-class InstallBootTool(unittest.TestCase):
-    """install-boot.py must fail loudly when the box is unreachable.
-
-    The manual equivalent of this tool silently did nothing when the card was
-    not reachable, which wasted several rounds. These checks pin the transport
-    choice and the loud failure.
-    """
-
-    @classmethod
-    def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location(
-            "installer", Path(__file__).resolve().parents[1] / "tools/install-boot.py")
-        cls.tool = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.tool)
-
-    def test_reachable_reports_the_port_it_tested(self):
-        seen = []
-        def probe(host, port, timeout=2):
-            seen.append((host, port))
-            return port == 5555
-        real = socket.socket
-        class Fake:
-            def __init__(self, *a, **k): pass
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def settimeout(self, v): pass
-            def connect_ex(self, addr):
-                return 0 if probe(*addr) else 111
-        with patch.object(socket, "socket", Fake):
-            self.assertTrue(self.tool.reachable(5555))
-            self.assertFalse(self.tool.reachable(22))
-        self.assertEqual([p for _, p in seen], [5555, 22])
-
-    def test_missing_files_are_rejected_before_any_transport(self):
-        with patch.object(self.tool, "OUT", Path("/nonexistent-dir")):
-            argv = ["install-boot.py", "--dtb", "nope.dtb"]
-            with patch.object(sys, "argv", argv):
-                with self.assertRaises(SystemExit):
-                    self.tool.main()
-
-    def test_linux_install_streams_over_stdin_not_per_chunk(self):
-        """One ssh call per file, because scp has no sftp-server here.
-
-        An earlier version sent base64 in 20 KB pieces, which needed 2783 ssh
-        invocations for the kernel image alone. The payload must go through
-        stdin in a single call and be hash-checked afterwards.
-        """
-        body = Path(self.tool.__file__).resolve().read_text()
-        start = body.index("def install_linux(")
-        end = body.index("def boot(")
-        section = body[start:end]
-        self.assertIn("input=payload", section)
-        self.assertNotIn("for i in range(0, len(data), chunk)", section)
-        # Verification against the manifest digest must still happen.
-        self.assertIn("digest(local)", section)
-
-    def test_boot_verifies_each_load_before_booting(self):
-        """A failed fatload must stop the run, not boot stale memory.
-
-        The manual procedure this replaced did check "bytes read", and losing
-        that check would make a bad transfer look like a kernel bug.
-        """
-        body = Path(self.tool.__file__).resolve().read_text()
-        start = body.index("def boot(")
-        end = body.index("def main(")
-        section = body[start:end]
-        self.assertIn('"bytes read"', section)
-        self.assertIn("step failed", section)
-        self.assertIn('"card in"', section)
-
-    def test_usb_start_runs_before_booti_when_requested(self):
-        """Round 73 worked after U-Boot ran "usb start"; that state is inherited.
-
-        The vendor controller/PHY init happens there, so Linux may then find the
-        glue and dwc3 windows already usable. The option must issue the command
-        before the loads, and stay absent by default.
-        """
-        body = Path(self.tool.__file__).resolve().read_text()
-        start = body.index("def boot(")
-        end = body.index("def main(")
-        section = body[start:end]
-        self.assertIn('b"usb start\\r"', section)
-        self.assertIn("if usb_start:", section)
-        # The usb start block must precede the mmc/fatload loop.
-        self.assertLess(section.index("if usb_start:"), section.index("mmc dev 0"))
-
-    def test_digest_is_sha256_of_the_file(self):
-        path = Path(self.tool.__file__).resolve().parents[1] / "tools/install-boot.py"
-        self.assertEqual(self.tool.digest(path),
-                         hashlib.sha256(path.read_bytes()).hexdigest())
+            base = Path(directory)
+            for name in ("ssh", "scp", "adb", "diskutil", "dd"):
+                command = base / name
+                command.write_text('#!/bin/sh\ntouch "$CALLS"\nexit 8\n')
+                command.chmod(0o755)
+            log = base / "calls"
+            env = dict(os.environ, PATH=f'{base}:{os.environ["PATH"]}', CALLS=str(log))
+            for command in (
+                ["bash", str(ROOT / "tools/flash-ramboot-over-ssh.sh"), "host", "x", "x.dtb", "true"],
+                [sys.executable, str(ROOT / "tools/install-boot.py"), "--dtb", "x.dtb"],
+                [sys.executable, str(ROOT / "tools/persist-uboot-env.py"), "env.txt"],
+                [sys.executable, str(ROOT / "tools/uboot_set_boot.py"), "--target", "linux"],
+                [sys.executable, str(ROOT / "tools/collect-boot.py"), "--dtb", "test.dtb"],
+                [sys.executable, str(ROOT / "tools/boot-debug-shell.py"), "--dtb", "test.dtb"],
+            ):
+                with self.subTest(command=command):
+                    result = subprocess.run(command, capture_output=True, text=True, env=env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(log.exists())

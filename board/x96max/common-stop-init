@@ -1,0 +1,6 @@
+#!/bin/busybox sh
+# Lab candidate: never start the normal service manager.
+echo "X96Max: lab candidate; machine and media verification not implemented" >&2
+while :; do
+    /bin/busybox sleep 3600
+done

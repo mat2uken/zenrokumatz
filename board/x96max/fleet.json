@@ -1,0 +1,162 @@
+{
+  "schema": 1,
+  "boards": {
+    "g12a-2g-rmii": {
+      "soc": "G12A",
+      "ram_mib": 2048,
+      "phy_id": "01803301",
+      "phy_mode": "rmii",
+      "dtb": "meson-g12a-x96-max-p.dtb",
+      "dt_model": "X96Max_P (G12A, 2 GiB, internal Ethernet PHY)",
+      "vdec": "amlogic,g12a-vdec",
+      "memory": [
+        0,
+        2147483648
+      ],
+      "uboot": {
+        "transport": "mmc",
+        "usb_init": false,
+        "usb_init_tftp": false
+      }
+    },
+    "g12a-4g-rgmii": {
+      "soc": "G12A",
+      "ram_mib": 4096,
+      "phy_id": "001cc916",
+      "phy_mode": "rgmii",
+      "dtb": "meson-g12a-x96-max-p-ephy-4g.dtb",
+      "dt_model": "X96Max_P (G12A, 4 GiB, external Ethernet PHY)",
+      "vdec": "amlogic,g12a-vdec",
+      "memory": [
+        1048576,
+        4117757952
+      ],
+      "uboot": {
+        "transport": "usb",
+        "usb_init": true,
+        "usb_init_tftp": false
+      }
+    },
+    "sm1-4g-rgmii": {
+      "soc": "SM1",
+      "ram_mib": 4096,
+      "phy_id": "001cc916",
+      "phy_mode": "rgmii",
+      "dtb": "meson-g12a-x96-max-p-sm1.dtb",
+      "dt_model": "X96Max_P (SM1, 4 GiB, external Ethernet PHY)",
+      "vdec": "amlogic,sm1-vdec",
+      "memory": [
+        1048576,
+        4117757952
+      ],
+      "uboot": {
+        "transport": "mmc",
+        "usb_init": true,
+        "usb_init_tftp": true
+      }
+    }
+  },
+  "tuners": {
+    "pxs1ud": {
+      "usb_id": "3275:0080",
+      "cfw": false,
+      "card": "remote"
+    },
+    "dt295-cfw": {
+      "usb_id": "06b8:103b",
+      "cfw": true,
+      "card": "local"
+    }
+  },
+  "services": {
+    "tvs": {
+      "name": "テレビ静岡",
+      "system": "terrestrial",
+      "channel": "17",
+      "sid": 35864,
+      "network_id": 32195,
+      "features": true
+    },
+    "bs11": {
+      "name": "BS11",
+      "system": "bs",
+      "channel": "BS09_0",
+      "sid": 211,
+      "network_id": 4,
+      "tsid": 16528,
+      "features": false
+    },
+    "sbs": {
+      "name": "SBS",
+      "system": "terrestrial",
+      "channel": "15",
+      "sid": 35856,
+      "network_id": 32194,
+      "features": true
+    }
+  },
+  "nas": {
+    "ipv4": "192.0.2.80",
+    "manager_port": 40776
+  },
+  "units": {
+    "unit1": {
+      "board": "g12a-2g-rmii",
+      "aml_dt": "g12a_u212_2g",
+      "legacy_root": "ext4",
+      "mac": "02:00:00:00:00:01",
+      "host_key": "SHA256:1111111111111111111111111111111111111111111",
+      "media": {
+        "kind": "sd",
+        "cid": "11111111111111111111111111111111",
+        "sectors": 241745920,
+        "partition": 1,
+        "fat_id": "A001-B001"
+      },
+      "tuner": "pxs1ud",
+      "hostname": "x96max-linux",
+      "ipv4": "192.0.2.109",
+      "service": "tvs",
+      "port": 40774
+    },
+    "unit2": {
+      "board": "g12a-4g-rgmii",
+      "aml_dt": "g12a_u211_4g",
+      "legacy_root": "ram",
+      "mac": "02:00:00:00:00:02",
+      "host_key": "SHA256:2222222222222222222222222222222222222222222",
+      "media": {
+        "kind": "usb",
+        "serial": "FIXTURE-USB-0002",
+        "usb_id": "0781:5580",
+        "sectors": 62533286,
+        "partition": 1,
+        "fat_id": "A002-B002"
+      },
+      "tuner": "dt295-cfw",
+      "hostname": "x96max-p2",
+      "ipv4": "192.0.2.123",
+      "service": "bs11",
+      "port": 40774
+    },
+    "unit3": {
+      "board": "sm1-4g-rgmii",
+      "aml_dt": "sm1_ac213_4g",
+      "legacy_root": "ram",
+      "mac": "02:00:00:00:00:03",
+      "host_key": "SHA256:3333333333333333333333333333333333333333333",
+      "media": {
+        "kind": "sd",
+        "cid": "33333333333333333333333333333333",
+        "sectors": 62333952,
+        "partition": 1,
+        "fat_id": "A003-B003"
+      },
+      "tuner": "dt295-cfw",
+      "hostname": "x96max-p3",
+      "ipv4": "192.0.2.56",
+      "service": "sbs",
+      "port": 40774
+    }
+  }
+}
